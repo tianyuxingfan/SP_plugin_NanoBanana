@@ -12,6 +12,7 @@ import glob
 import shutil
 import struct
 import zlib
+import random
 import threading
 import queue as py_queue
 from collections import deque
@@ -49,11 +50,11 @@ except Exception:
 from PySide6 import QtWidgets, QtCore, QtGui
 from ai_view_to_paint import config
 from ai_view_to_paint.clients import build_image_client
-from ai_view_to_paint.config import ALLOWED_MODELS, DEFAULT_ATLAS_BG, DEFAULT_IMAGE_SIZE, DEFAULT_MODEL, DEFAULT_MULTI_PROMPT, DEFAULT_MULTI_REF_PROMPT, DEFAULT_MULTI_TILE_SIZE, DEFAULT_NORMAL_PROMPT, DEFAULT_OUTPUT_DIR, DEFAULT_PROMPT_ONLY_PROMPT, DEFAULT_PROMPT_ONLY_REF_PROMPT, DEFAULT_SINGLE_PROMPT, DEFAULT_SINGLE_REF_PROMPT, DEFAULT_UV_GUIDE_PROMPT, DEFAULT_UV_GUIDE_REF_PROMPT, DEFAULT_UV_GUIDE_TILE_SIZE, ENABLE_HTTP_DEBUG_BODY, LOG_DEBUG, LOG_ERROR, LOG_INFO, LOG_WARN, MODE_MULTI, MODE_PROMPT_ONLY, MODE_SINGLE, MODE_UV_GUIDE, MULTIVIEW_ROT_PRESETS, MULTIVIEW_SET_4, MULTIVIEW_SET_6, PANEL_OBJECT_NAME, PLUGIN_TITLE, PROJECTOR_DEPTH_SCALE, PROJECTOR_GLOBAL_SCALE_MULTIPLIER, PROJECTOR_ROTATION_EULER_OFFSET, PROJECTOR_VIEW_FIT_SCALE, THUMB_GRID_H, THUMB_GRID_W, THUMB_SIZE, UV_EXPORT_PRESET_NAME
+from ai_view_to_paint.config import ALLOWED_MODELS, DEFAULT_ATLAS_BG, DEFAULT_IMAGE_SIZE, DEFAULT_MAX_CONCURRENT_TASKS, DEFAULT_MODEL, DEFAULT_MULTI_PROMPT, DEFAULT_SUBMIT_MIN_INTERVAL, DEFAULT_MULTI_REF_PROMPT, DEFAULT_MULTI_TILE_SIZE, DEFAULT_NORMAL_PROMPT, DEFAULT_OUTPUT_DIR, DEFAULT_PROMPT_ONLY_PROMPT, DEFAULT_PROMPT_ONLY_REF_PROMPT, DEFAULT_SINGLE_PROMPT, DEFAULT_SINGLE_REF_PROMPT, DEFAULT_UV_GUIDE_PROMPT, DEFAULT_UV_GUIDE_REF_PROMPT, DEFAULT_UV_GUIDE_TILE_SIZE, ENABLE_HTTP_DEBUG_BODY, LOG_DEBUG, LOG_ERROR, LOG_INFO, LOG_WARN, MODE_MULTI, MODE_PROMPT_ONLY, MODE_SINGLE, MODE_UV_GUIDE, MULTIVIEW_ROT_PRESETS, MULTIVIEW_SET_4, MAX_CONCURRENT_TASKS_LIMIT, MAX_GENERATE_ATTEMPTS, MULTIVIEW_SET_6, PANEL_OBJECT_NAME, PLUGIN_TITLE, PROJECTOR_DEPTH_SCALE, PROJECTOR_GLOBAL_SCALE_MULTIPLIER, PROJECTOR_ROTATION_EULER_OFFSET, PROJECTOR_VIEW_FIT_SCALE, THUMB_GRID_H, THUMB_GRID_W, THUMB_SIZE, UV_EXPORT_PRESET_NAME
 from ai_view_to_paint.dialogs import ReferenceImagesDialog, SettingsDialog
 from ai_view_to_paint.image_utils import build_multiview_atlas, load_pixmap_safe, normalize_square_contain_with_manifest, sanitize_png_bytes, split_single_result_by_manifest
 from ai_view_to_paint.log_utils import _emit_log, log_debug, set_log_level, set_ui_log_sink
-from ai_view_to_paint.utils import ensure_dir, get_image_size_safe, load_plugin_settings, merge_plugin_settings, normalize_path_str, now_str_readable, read_json, safe_remove, save_plugin_settings, ui_join_paths, ui_path_text, unique_stamp, write_binary, write_json
+from ai_view_to_paint.utils import ensure_dir, get_image_size_safe, load_plugin_settings, merge_plugin_settings, normalize_path_str, now_str_readable, read_json, safe_remove, save_plugin_settings, strip_empty_prompt_tail, ui_join_paths, ui_path_text, unique_stamp, write_binary, write_json
 from ai_view_to_paint.widgets import PreviewImageLabel, ThumbIconOnlyDelegate, ThumbListWidget
 
 class AIGenPanel(QtWidgets.QWidget):
@@ -68,16 +69,22 @@ class AIGenPanel(QtWidgets.QWidget):
 
         self.last_result_path = None
         self.current_preview_record = None
-        self.pending_job_context = None
         self.pending_apply_payload = None
         self._suppress_tab_clear = False
         self.reference_image_paths = []
-        self._last_progress_log_text = ""
 
         self.gen_queue = py_queue.Queue()
-        self.gen_thread = None
-        self.gen_running = False
-        self.gen_cancel_requested = False
+
+        # 多任务并发：每个生成任务独立线程、独立取消标记、独立上下文
+        self.gen_tasks = {}
+        self.gen_tasks_lock = threading.Lock()
+        self.gen_task_seq = 0
+
+        # 提交节流：多任务并发时错开请求，避免同一瞬间打爆上游
+        self._submit_lock = threading.Lock()
+        self._submit_min_interval = DEFAULT_SUBMIT_MIN_INTERVAL
+        self._last_submit_time = 0.0
+        self._consecutive_failures = 0
 
         self.thumb_size = QtCore.QSize(THUMB_SIZE, THUMB_SIZE)
         self.thumb_grid_size = QtCore.QSize(THUMB_GRID_W, THUMB_GRID_H)
@@ -303,8 +310,9 @@ class AIGenPanel(QtWidgets.QWidget):
         self.generate_btn = QtWidgets.QPushButton("生成")
         self.apply_btn = QtWidgets.QPushButton("映射")
         self.settings_btn = QtWidgets.QPushButton("设置")
+        self.stop_btn = QtWidgets.QPushButton("停止")
 
-        for b in [self.capture_btn, self.generate_btn, self.apply_btn, self.settings_btn]:
+        for b in [self.capture_btn, self.generate_btn, self.apply_btn, self.settings_btn, self.stop_btn]:
             b.setMinimumHeight(30)
             b.setMinimumWidth(0)
             b.setSizePolicy(
@@ -314,16 +322,19 @@ class AIGenPanel(QtWidgets.QWidget):
             b.setStyleSheet("""
                 QPushButton {
                     min-width: 0px;
-                    padding: 4px 16px;
+                    padding: 4px 10px;
                 }
             """)
 
         self.apply_btn.setEnabled(False)
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.setToolTip("停止当前所有进行中的生成任务")
 
         btn_layout.addWidget(self.capture_btn, 1)
         btn_layout.addWidget(self.generate_btn, 1)
         btn_layout.addWidget(self.apply_btn, 1)
         btn_layout.addWidget(self.settings_btn, 1)
+        btn_layout.addWidget(self.stop_btn, 1)
 
         layout.addLayout(btn_layout)
 
@@ -391,6 +402,7 @@ class AIGenPanel(QtWidgets.QWidget):
 
         self.capture_btn.clicked.connect(self.on_capture_clicked)
         self.generate_btn.clicked.connect(self.on_generate_clicked)
+        self.stop_btn.clicked.connect(self.on_stop_tasks_clicked)
         self.apply_btn.clicked.connect(self.on_apply_clicked)
         self.settings_btn.clicked.connect(self.on_settings_clicked)
         self.open_dir_btn.clicked.connect(self.on_open_dir_clicked)
@@ -480,6 +492,8 @@ class AIGenPanel(QtWidgets.QWidget):
         }
 
     def refresh_prompt_by_mode_and_refs(self, force=False):
+        # force=True 表示切换了模式，一律替换为该模式的模板，避免提示词与模式对不上；
+        # force=False 只是参考图数量变化，模式没变，用户手动改过的内容要保留
         mode = self.mode_combo.currentText()
         ref_count = len(self.get_valid_reference_image_paths())
 
@@ -488,7 +502,7 @@ class AIGenPanel(QtWidgets.QWidget):
             target_prompt = DEFAULT_PROMPT_ONLY_REF_PROMPT if ref_count > 0 else DEFAULT_PROMPT_ONLY_PROMPT
 
         elif mode == MODE_UV_GUIDE:
-            status = "UV导出模式（参考图{}张）".format(ref_count)
+            status = "UV贴图模式（参考图{}张）".format(ref_count)
             target_prompt = DEFAULT_UV_GUIDE_REF_PROMPT if ref_count > 0 else DEFAULT_UV_GUIDE_PROMPT
 
         elif mode == MODE_MULTI:
@@ -502,8 +516,14 @@ class AIGenPanel(QtWidgets.QWidget):
         self.status_label.setText(status)
 
         current_text = self.prompt_edit.toPlainText()
-        if force or current_text in self.default_prompt_candidates():
-            self.prompt_edit.setPlainText(target_prompt)
+        is_untouched = (not current_text.strip()) or (current_text in self.default_prompt_candidates())
+
+        # 提示词与当前模式不匹配容易出错，切模式时不保留旧内容
+        if not force and not is_untouched:
+            self.status_label.setText(status + "（保留自定义提示词）")
+            return
+
+        self.prompt_edit.setPlainText(target_prompt)
 
     def refresh_reference_images_button_text(self):
         valid_paths = self.get_valid_reference_image_paths()
@@ -575,7 +595,8 @@ class AIGenPanel(QtWidgets.QWidget):
         return paths
 
     def build_effective_prompt(self, base_prompt, mode, ref_count, has_capture):
-        return (base_prompt or "").strip()
+        # 末尾没填内容的"材质指定："不能提交给模型，直接去掉
+        return strip_empty_prompt_tail(base_prompt)
 
     def log(self, text, level=LOG_INFO, tag="UI"):
         _emit_log(level, tag, text)
@@ -1889,11 +1910,6 @@ class AIGenPanel(QtWidgets.QWidget):
         return None
 
     def refresh_apply_button_from_selection(self):
-        if self.gen_running:
-            self.pending_apply_payload = None
-            self.apply_btn.setEnabled(False)
-            return
-
         payload = None
         current_widget = self.preview_tabs.currentWidget()
 
@@ -2450,32 +2466,187 @@ class AIGenPanel(QtWidgets.QWidget):
         except py_queue.Empty:
             pass
 
-    def set_ui_busy(self, busy):
-        self.capture_btn.setEnabled(not busy)
-        self.generate_btn.setEnabled(not busy)
-        self.settings_btn.setEnabled(not busy)
-        self.open_dir_btn.setEnabled(not busy)
-        self.mode_combo.setEnabled(not busy)
-        self.multi_set_combo.setEnabled(not busy)
-        self.ref_images_btn.setEnabled(not busy)
+    def get_max_concurrent_tasks(self):
+        try:
+            value = int(self.settings_data.get(
+                "max_concurrent_tasks",
+                DEFAULT_MAX_CONCURRENT_TASKS
+            ))
+        except Exception:
+            value = DEFAULT_MAX_CONCURRENT_TASKS
 
-        if busy:
-            self.apply_btn.setEnabled(False)
-        else:
-            self.refresh_apply_button_from_selection()
+        return min(max(1, value), MAX_CONCURRENT_TASKS_LIMIT)
+
+    @property
+    def gen_running(self):
+        """兼容旧逻辑：只要有任意任务在跑就视为 running"""
+        return self.running_task_count() > 0
+
+    def running_task_count(self):
+        with self.gen_tasks_lock:
+            return len(self.gen_tasks)
+
+    def set_ui_busy(self, busy):
+        # 多任务并发：不再把任何按钮置灰，只刷新任务状态显示
+        self.update_task_ui_state()
+
+    def update_task_ui_state(self):
+        running = self.running_task_count()
+        self.stop_btn.setEnabled(running > 0)
+        self.stop_btn.setText("停止({})".format(running) if running else "停止")
+
+    def show_tasks_status(self, text=None, task_id=None):
+        running = self.running_task_count()
+        if running <= 0:
+            return
+
+        parts = ["进行中 {} 个任务".format(running)]
+
+        if text:
+            tag = "T{}".format(task_id) if task_id is not None else ""
+            parts.append("{} {}".format(tag, text).strip())
+
+        self.status_label.setText(" · ".join(parts))
+
+    def on_stop_tasks_clicked(self):
+        with self.gen_tasks_lock:
+            tasks = list(self.gen_tasks.values())
+
+        if not tasks:
+            self.update_task_ui_state()
+            return
+
+        for t in tasks:
+            t["cancel"] = True
+
+        self.log("已请求停止 {} 个进行中的任务".format(len(tasks)), tag="GEN")
+        self.status_label.setText("正在停止 {} 个任务...".format(len(tasks)))
+
+    def cancel_all_tasks(self):
+        with self.gen_tasks_lock:
+            tasks = list(self.gen_tasks.values())
+
+        for t in tasks:
+            t["cancel"] = True
+
+        return len(tasks)
 
     def is_retryable_generate_error(self, msg):
         text = str(msg or "").lower()
-        keys = [
+
+        if not text:
+            return False
+
+        # 明确不可重试：内容违规、鉴权、余额、参数错误等，重提也不会成功
+        fatal_keys = [
+            "violation",
+            "sensitive",
+            "invalid api key",
+            "unauthorized",
+            "forbidden",
+            "permission denied",
+            "insufficient balance",
+            "insufficient",
+            "not found",
+            "invalid parameter",
+            "invalid model",
+            "missing required",
+            "no such model",
+        ]
+
+        if any(k in text for k in fatal_keys):
+            return False
+
+        # 上游/网络/限流类故障：重新提交通常能成功
+        retry_keys = [
             "google gemini timeout",
             "timeout",
             "timed out",
             "gateway timeout",
             "upstream timeout",
+            "upstream",
+            "stream was interrupted",
+            "interrupted",
+            "incomplete",
+            "retry later",
+            "please retry",
+            "try again",
             "temporarily unavailable",
+            "service unavailable",
+            "bad gateway",
+            "internal server error",
+            "internal error",
+            "overloaded",
+            "rate limit",
+            "too many requests",
+            "concurrent limit",
+            "too many concurrent",
+            "http error 429",
+            "http error 500",
+            "http error 502",
+            "http error 503",
+            "http error 504",
+            "connection reset",
+            "connection aborted",
+            "connection refused",
+            "unexpected_eof",
+            "ssleof",
             "failure_reason=error",
         ]
-        return any(k in text for k in keys)
+
+        return any(k in text for k in retry_keys)
+
+    def get_generate_attempts(self, mode_name=None, multiview=False):
+        """本模式允许的提交次数。
+
+        只有多视角模式保留自动重提：一次多视角任务包含多张图，失败代价高。
+        单视图 / UV / 纯提示词 / 法线转换等失败后不自动重提，由用户手动再点一次【生成】。
+        """
+        if multiview or str(mode_name or "") == MODE_MULTI:
+            return MAX_GENERATE_ATTEMPTS
+
+        return 1
+
+    def sleep_with_cancel(self, seconds, cancel_cb=None, step=0.2):
+        wait_left = float(seconds or 0)
+
+        while wait_left > 0:
+            if cancel_cb and cancel_cb():
+                raise RuntimeError("已取消")
+
+            s = min(step, wait_left)
+            time.sleep(s)
+            wait_left -= s
+
+    def throttle_submit(self):
+        """多任务并发时错开提交请求，降低上游被打断的概率"""
+        interval = float(self._submit_min_interval or 0)
+
+        if interval <= 0:
+            return
+
+        with self._submit_lock:
+            now = time.time()
+            wait = interval - (now - self._last_submit_time)
+
+            if wait > 0:
+                time.sleep(wait)
+
+            self._last_submit_time = time.time()
+
+    def note_submit_result(self, ok):
+        """连续失败时自动拉大提交间隔，成功则恢复默认节奏"""
+        with self._submit_lock:
+            if ok:
+                self._consecutive_failures = 0
+                self._submit_min_interval = DEFAULT_SUBMIT_MIN_INTERVAL
+                return
+
+            self._consecutive_failures += 1
+            self._submit_min_interval = min(
+                5.0,
+                DEFAULT_SUBMIT_MIN_INTERVAL * (2 ** min(3, self._consecutive_failures))
+            )
 
     def normalize_model_image_size(self, model, image_size):
         model = str(model or "").strip().lower()
@@ -2519,8 +2690,16 @@ class AIGenPanel(QtWidgets.QWidget):
             return "重试中"
         return text[:12]
 
+    def build_multiview_view_prompt(self, base_prompt, view):
+        # 每个视角单独提交，需要告诉模型当前画的是哪个视角，减少前后/左右处理不一致
+        label = str((view or {}).get("slot_label") or (view or {}).get("slot_name") or "").strip()
+        if not label:
+            return base_prompt
+        return "当前视角：{}\n\n{}".format(label, base_prompt)
+
     def _generate_multiview_group_record(self, views, prompt, model, aspect_ratio, image_size,
-                                         output_dir, ctx, progress_cb, cancel_cb):
+                                         output_dir, ctx, progress_cb, cancel_cb, client=None):
+        client = client or self.client
         ensure_dir(output_dir)
         stamp = unique_stamp()
 
@@ -2546,6 +2725,7 @@ class AIGenPanel(QtWidgets.QWidget):
         def run_worker(view):
             slot_name = str(view.get("slot_name") or "view")
             slot_label = str(view.get("slot_label") or slot_name)
+            view_prompt = self.build_multiview_view_prompt(prompt, view)
 
             def pcb(text):
                 report_slot_progress(slot_label, text)
@@ -2555,17 +2735,20 @@ class AIGenPanel(QtWidgets.QWidget):
 
                 image_bytes = None
                 last_error = None
-                max_attempts = 2
+                # 多视角一次提交多张图，失败代价高，保留自动重提
+                max_attempts = self.get_generate_attempts(MODE_MULTI)
 
                 for attempt in range(1, max_attempts + 1):
                     try:
                         if attempt > 1:
-                            pcb("提交失败，正在重试({}/{})...".format(attempt, max_attempts))
+                            pcb("重试 {}/{}".format(attempt, max_attempts))
+
+                        self.throttle_submit()
 
                         if len(submit_paths) > 1:
-                            image_bytes = self.client.generate_from_images(
+                            image_bytes = client.generate_from_images(
                                 image_paths=submit_paths,
-                                prompt=prompt,
+                                prompt=view_prompt,
                                 model=model,
                                 aspect_ratio=aspect_ratio,
                                 image_size=image_size,
@@ -2574,9 +2757,9 @@ class AIGenPanel(QtWidgets.QWidget):
                                 cancel_cb=cancel_cb
                             )
                         else:
-                            image_bytes = self.client.generate_from_image(
+                            image_bytes = client.generate_from_image(
                                 image_path=submit_paths[0],
-                                prompt=prompt,
+                                prompt=view_prompt,
                                 model=model,
                                 aspect_ratio=aspect_ratio,
                                 image_size=image_size,
@@ -2584,22 +2767,22 @@ class AIGenPanel(QtWidgets.QWidget):
                                 progress_cb=pcb,
                                 cancel_cb=cancel_cb
                             )
+                        self.note_submit_result(True)
                         break
 
                     except Exception as e:
                         last_error = e
                         if cancel_cb and cancel_cb():
                             raise RuntimeError("已取消")
+
                         if attempt >= max_attempts or not self.is_retryable_generate_error(str(e)):
                             raise
-                        pcb("检测到可重试错误: {}".format(e))
-                        wait_left = 2.0
-                        while wait_left > 0:
-                            if cancel_cb and cancel_cb():
-                                raise RuntimeError("已取消")
-                            step = min(0.2, wait_left)
-                            time.sleep(step)
-                            wait_left -= step
+
+                        self.note_submit_result(False)
+
+                        backoff = min(12.0, 2.5 * attempt) + random.uniform(0.0, 2.0)
+                        pcb("上游异常，{:.0f}s 后重试".format(backoff))
+                        self.sleep_with_cancel(backoff, cancel_cb)
 
                 if image_bytes is None:
                     raise RuntimeError("生成失败: 未获得图片数据，last_error={}".format(last_error))
@@ -2710,21 +2893,46 @@ class AIGenPanel(QtWidgets.QWidget):
 
     def start_background_generate(self, capture_path=None, input_image_paths=None, camera_state=None, ctx=None,
                                   prompt_override=None, aspect_ratio_override=None):
-        if self.gen_running:
-            raise RuntimeError("已有生成任务正在运行")
-
         ctx = ctx or {}
 
-        self.gen_running = True
-        self.gen_cancel_requested = False
-        self.pending_job_context = ctx
-        self.clear_generate_queue()
-        self.set_ui_busy(True)
-        self.preview_tabs.setCurrentWidget(self.log_page)
-        self._last_progress_log_text = ""
+        # 多任务并发：仅限制同时进行的最大任务数，不再要求"一次只能一个"
+        max_tasks = self.get_max_concurrent_tasks()
+        if self.running_task_count() >= max_tasks:
+            raise RuntimeError(
+                "同时进行的任务已达上限 {} 个，请等待部分任务完成后再提交".format(max_tasks)
+            )
 
-        user_prompt = self.prompt_edit.toPlainText().strip()
-        prompt = prompt_override if prompt_override is not None else user_prompt
+        with self.gen_tasks_lock:
+            self.gen_task_seq += 1
+            task_id = self.gen_task_seq
+            task = {
+                "id": task_id,
+                "cancel": False,
+                "ctx": ctx,
+                "thread": None,
+                "last_progress": "",
+                "last_progress_log": "",
+            }
+            self.gen_tasks[task_id] = task
+
+            if not self.gen_poll_timer.isActive():
+                self.gen_poll_timer.start()
+
+        # 只有第一个任务才把视图切到日志页，后续任务不打断当前视图
+        only_task = (self.running_task_count() == 1)
+
+        def tlog(text, level=LOG_INFO, tag="GEN"):
+            self.log("[T{}] {}".format(task_id, text), level=level, tag=tag)
+
+        # 每个任务快照一份 API 客户端，运行中修改设置不会影响已经提交的任务
+        client = self.client
+
+        self.update_task_ui_state()
+        if only_task:
+            self.preview_tabs.setCurrentWidget(self.log_page)
+
+        user_prompt = strip_empty_prompt_tail(self.prompt_edit.toPlainText())
+        prompt = strip_empty_prompt_tail(prompt_override) if prompt_override is not None else user_prompt
 
         model = self.model_combo.currentText().strip()
         aspect_ratio = str(aspect_ratio_override or "auto").strip() or "auto"
@@ -2732,7 +2940,7 @@ class AIGenPanel(QtWidgets.QWidget):
 
         fixed_image_size = self.normalize_model_image_size(model, image_size)
         if fixed_image_size != image_size:
-            self.log(
+            tlog(
                 "检测到模型 {} 不兼容分辨率 {}，已自动调整为 {}".format(
                     model, image_size, fixed_image_size
                 ),
@@ -2750,7 +2958,7 @@ class AIGenPanel(QtWidgets.QWidget):
         mode_name = str(ctx.get("mode", "") or "unknown")
         provider = self.settings_data.get("provider", "")
 
-        self.log(
+        tlog(
             "开始生成: mode={} provider={} model={} size={} aspect={} images={}".format(
                 mode_name, provider, model, image_size, aspect_ratio, len(submit_image_paths)
             ),
@@ -2780,7 +2988,7 @@ class AIGenPanel(QtWidgets.QWidget):
             ref_descs.append("{}({}x{})".format(os.path.basename(p), w, h))
 
         if capture_desc != "-" or ref_descs:
-            self.log(
+            tlog(
                 "输入图: capture={} refs={}".format(
                     capture_desc,
                     ", ".join(ref_descs) if ref_descs else "0"
@@ -2791,13 +2999,14 @@ class AIGenPanel(QtWidgets.QWidget):
         def progress_cb(text):
             self.gen_queue.put({
                 "type": "progress",
+                "task_id": task_id,
                 "text": text
             })
 
         def cancel_cb():
-            return self.gen_cancel_requested
+            return bool(task["cancel"])
 
-        def thread_main():
+        def thread_main(task_id):
             try:
                 if ctx.get("multiview_views"):
                     record = self._generate_multiview_group_record(
@@ -2809,26 +3018,31 @@ class AIGenPanel(QtWidgets.QWidget):
                         output_dir=output_dir,
                         ctx=ctx,
                         progress_cb=progress_cb,
-                        cancel_cb=cancel_cb
+                        cancel_cb=cancel_cb,
+                        client=client
                     )
                     self.gen_queue.put({
                         "type": "finished",
+                        "task_id": task_id,
                         "record": record
                     })
                     return
 
-                max_attempts = 2
+                # 只有多视角模式自动重提；单视图 / UV 等失败后直接抛出，由用户手动重试
+                max_attempts = self.get_generate_attempts(mode_name, bool(ctx.get("multiview_views")))
                 image_bytes = None
                 last_error = None
 
                 for attempt in range(1, max_attempts + 1):
                     try:
                         if attempt > 1:
-                            progress_cb("提交失败，正在重试({}/{})...".format(attempt, max_attempts))
+                            progress_cb("重试 {}/{}".format(attempt, max_attempts))
+
+                        self.throttle_submit()
 
                         if submit_image_paths:
                             if len(submit_image_paths) == 1:
-                                image_bytes = self.client.generate_from_image(
+                                image_bytes = client.generate_from_image(
                                     image_path=submit_image_paths[0],
                                     prompt=prompt,
                                     model=model,
@@ -2839,7 +3053,7 @@ class AIGenPanel(QtWidgets.QWidget):
                                     cancel_cb=cancel_cb
                                 )
                             else:
-                                image_bytes = self.client.generate_from_images(
+                                image_bytes = client.generate_from_images(
                                     image_paths=submit_image_paths,
                                     prompt=prompt,
                                     model=model,
@@ -2850,7 +3064,7 @@ class AIGenPanel(QtWidgets.QWidget):
                                     cancel_cb=cancel_cb
                                 )
                         else:
-                            image_bytes = self.client.generate_from_prompt(
+                            image_bytes = client.generate_from_prompt(
                                 prompt=prompt,
                                 model=model,
                                 aspect_ratio=aspect_ratio,
@@ -2860,6 +3074,7 @@ class AIGenPanel(QtWidgets.QWidget):
                                 cancel_cb=cancel_cb
                             )
 
+                        self.note_submit_result(True)
                         break
 
                     except Exception as e:
@@ -2872,15 +3087,13 @@ class AIGenPanel(QtWidgets.QWidget):
                         if attempt >= max_attempts or not self.is_retryable_generate_error(err_text):
                             raise
 
-                        progress_cb("检测到可重试错误: {}".format(err_text))
+                        self.note_submit_result(False)
 
-                        wait_left = 2.0
-                        while wait_left > 0:
-                            if cancel_cb and cancel_cb():
-                                raise RuntimeError("已取消")
-                            step = min(0.2, wait_left)
-                            time.sleep(step)
-                            wait_left -= step
+                        backoff = min(12.0, 2.5 * attempt) + random.uniform(0.0, 2.0)
+                        progress_cb("上游异常，{:.0f}s 后重试({}/{}): {}".format(
+                            backoff, attempt + 1, max_attempts, err_text[:60]
+                        ))
+                        self.sleep_with_cancel(backoff, cancel_cb)
 
                 if image_bytes is None:
                     raise RuntimeError("生成失败: 未获得图片数据，last_error={}".format(last_error))
@@ -2953,68 +3166,105 @@ class AIGenPanel(QtWidgets.QWidget):
 
                 self.gen_queue.put({
                     "type": "finished",
+                    "task_id": task_id,
                     "record": record
                 })
 
             except Exception as e:
                 self.gen_queue.put({
                     "type": "error",
+                    "task_id": task_id,
                     "text": str(e),
                     "trace": traceback.format_exc()
                 })
 
-        self.gen_thread = threading.Thread(target=thread_main, daemon=True)
-        self.gen_thread.start()
-        self.gen_poll_timer.start()
+        t = threading.Thread(
+            target=thread_main,
+            args=(task_id,),
+            name="AIViewToPaint-Gen-{}".format(task_id),
+            daemon=True
+        )
+        task["thread"] = t
+        t.start()
+
+    def pop_generate_task(self, task_id):
+        with self.gen_tasks_lock:
+            return self.gen_tasks.pop(task_id, None)
 
     def poll_generate_queue(self):
-        processed = False
-
         while True:
             try:
                 msg = self.gen_queue.get_nowait()
             except py_queue.Empty:
                 break
 
-            processed = True
             mtype = msg.get("type")
+            task_id = msg.get("task_id")
 
             if mtype == "progress":
+                task = self.gen_tasks.get(task_id) if task_id is not None else None
+                if task is None:
+                    continue
+
                 text = msg.get("text", "处理中...")
-                self.set_status(text)
+                task["last_progress"] = text
 
                 key = self._normalize_progress_log_key(text)
-                if key != self._last_progress_log_text:
-                    self.log(text, tag="GEN")
-                    self._last_progress_log_text = key
+                if key != task.get("last_progress_log"):
+                    task["last_progress_log"] = key
+                    self.log("[T{}] {}".format(task_id, text), tag="GEN")
+
+                self.show_tasks_status(text, task_id)
 
             elif mtype == "error":
-                ctx = self.pending_job_context or {}
-                self.cleanup_pending_job_temp_files(ctx)
-                self.pending_job_context = None
-                self._last_progress_log_text = ""
+                task = self.pop_generate_task(task_id) or {}
+                self.cleanup_pending_job_temp_files(task.get("ctx") or {})
 
-                self.gen_running = False
-                self.gen_thread = None
-                self.gen_poll_timer.stop()
-                self.set_ui_busy(False)
+                err_text = str(msg.get("text", "unknown") or "unknown")
                 self.log(msg.get("trace", ""), level=LOG_ERROR, tag="TRACE")
-                self.preview_tabs.setCurrentWidget(self.log_page)
-                self.set_status("生成失败: {}".format(msg.get("text", "unknown")))
-                return
+
+                if "已取消" in err_text:
+                    self.log("[T{}] 任务已取消".format(task_id), tag="GEN")
+                    self.status_label.setText("T{} 已取消".format(task_id))
+                else:
+                    self.log("[T{}] 生成失败: {}".format(task_id, err_text), level=LOG_ERROR, tag="GEN")
+
+                    if self.is_retryable_generate_error(err_text):
+                        task_ctx = task.get("ctx") or {}
+                        attempts = self.get_generate_attempts(
+                            task_ctx.get("mode"),
+                            bool(task_ctx.get("multiview_views"))
+                        )
+
+                        if attempts > 1:
+                            self.log(
+                                "该错误属上游/网络类故障，已自动重提 {} 次仍未成功；"
+                                "若持续出现，建议在设置里把【最大并发任务】调小（如 2~3）".format(
+                                    attempts - 1
+                                ),
+                                level=LOG_WARN,
+                                tag="GEN"
+                            )
+                        else:
+                            self.log(
+                                "该错误属上游/网络类瞬时故障，本模式不自动重提，"
+                                "直接再点一次【生成】即可",
+                                level=LOG_WARN,
+                                tag="GEN"
+                            )
+
+                    self.preview_tabs.setCurrentWidget(self.log_page)
+                    self.status_label.setText("T{} 生成失败: {}".format(task_id, err_text))
+
+                self.update_task_ui_state()
 
             elif mtype == "finished":
-                self._last_progress_log_text = ""
+                task = self.pop_generate_task(task_id) or {}
+                self.handle_generate_finished(msg.get("record") or {}, task)
 
-                self.gen_running = False
-                self.gen_thread = None
-                self.gen_poll_timer.stop()
-                self.set_ui_busy(False)
-                self.handle_generate_finished(msg.get("record") or {})
-                return
-
-        if not processed and not self.gen_running:
+        if self.running_task_count() == 0:
             self.gen_poll_timer.stop()
+            self.update_task_ui_state()
 
     def get_capture_record_expected_mode(self, record):
         if not isinstance(record, dict):
@@ -3183,13 +3433,19 @@ class AIGenPanel(QtWidgets.QWidget):
             )
 
         except Exception as e:
-            self.set_ui_busy(False)
+            self.update_task_ui_state()
             self.preview_tabs.setCurrentWidget(self.log_page)
             self.set_status("生成失败: {}".format(e), write_log=True)
 
-    def handle_generate_finished(self, record):
-        ctx = self.pending_job_context or {}
-        self.pending_job_context = None
+    def handle_generate_finished(self, record, task=None):
+        task = task or {}
+        task_id = task.get("id")
+        ctx = task.get("ctx") or {}
+
+        tag_text = "[T{}]".format(task_id) if task_id is not None else ""
+
+        def status_text(text):
+            return "{} {}".format(tag_text, text).strip()
 
         try:
             result_path = record.get("result_path")
@@ -3197,13 +3453,13 @@ class AIGenPanel(QtWidgets.QWidget):
 
             if not result_path or not os.path.exists(result_path):
                 self.preview_tabs.setCurrentWidget(self.log_page)
-                self.set_status("生成完成，但结果图片无效")
+                self.set_status(status_text("生成完成，但结果图片无效"))
                 return
 
             img = QtGui.QImage(result_path)
             if img.isNull():
                 self.preview_tabs.setCurrentWidget(self.log_page)
-                self.set_status("生成完成，但结果图片无法解码")
+                self.set_status(status_text("生成完成，但结果图片无法解码"))
                 return
 
             if (
@@ -3237,12 +3493,19 @@ class AIGenPanel(QtWidgets.QWidget):
                 self.result_list.setCurrentItem(item)
                 self.preview_record(record)
 
-            self.log("生成完成: {}".format(result_path), tag="GEN")
-            self.status_label.setText("生成完成")
+            self.log("{} 生成完成: {}".format(tag_text, result_path).strip(), tag="GEN")
+
+            rest = self.running_task_count()
+            if rest > 0:
+                self.status_label.setText(status_text("生成完成，仍有 {} 个任务进行中".format(rest)))
+            else:
+                self.status_label.setText(status_text("生成完成"))
+
             self.refresh_apply_button_from_selection()
 
         finally:
             self.cleanup_pending_job_temp_files(ctx)
+            self.update_task_ui_state()
 
     def get_texture_usage_for_import(self):
         if sp_resource is None or not hasattr(sp_resource, "Usage"):
@@ -3669,8 +3932,7 @@ class AIGenPanel(QtWidgets.QWidget):
         save_plugin_settings(self.settings_data)
 
     def cleanup(self):
-        self.gen_cancel_requested = True
-        self.gen_running = False
+        self.cancel_all_tasks()
         try:
             self.gen_poll_timer.stop()
         except Exception:

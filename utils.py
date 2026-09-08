@@ -47,7 +47,7 @@ except Exception:
     sp_export = None
 
 from PySide6 import QtWidgets, QtCore, QtGui
-from ai_view_to_paint.config import ALLOWED_MODELS, DEFAULT_IMAGE_SIZE, DEFAULT_MODEL, DEFAULT_OUTPUT_DIR, DEFAULT_POLL_INTERVAL, DEFAULT_POLL_TIMEOUT, DEFAULT_SETTINGS, PROVIDER_GRSAI, PROVIDER_PRESETS, PROVIDER_RUNNINGHUB, RESULT_PATH, RUNNINGHUB_DEFAULT_SUBMIT_PATH, RUNNINGHUB_LEGACY_SUBMIT_PATH, RUNNINGHUB_RESULT_PATH, RUNNINGHUB_TEXT_PATH, RUNNINGHUB_UPLOAD_BINARY, RUNNINGHUB_UPLOAD_DATA_URI, RUNNINGHUB_UPLOAD_PATH, SUBMIT_PATH
+from ai_view_to_paint.config import ALLOWED_MODELS, DEFAULT_IMAGE_SIZE, DEFAULT_MAX_CONCURRENT_TASKS, DEFAULT_MODEL, DEFAULT_OUTPUT_DIR, DEFAULT_POLL_INTERVAL, DEFAULT_POLL_TIMEOUT, DEFAULT_SETTINGS, MAX_CONCURRENT_TASKS_LIMIT, PROVIDER_GRSAI, PROVIDER_PRESETS, PROVIDER_RUNNINGHUB, RESULT_PATH, RUNNINGHUB_DEFAULT_SUBMIT_PATH, RUNNINGHUB_LEGACY_SUBMIT_PATH, RUNNINGHUB_RESULT_PATH, RUNNINGHUB_TEXT_PATH, RUNNINGHUB_UPLOAD_BINARY, RUNNINGHUB_UPLOAD_DATA_URI, RUNNINGHUB_UPLOAD_PATH, SUBMIT_PATH
 
 def parse_sse_data_json_lines(text):
     events = []
@@ -272,6 +272,12 @@ def merge_plugin_settings(data=None):
     except Exception:
         settings["poll_timeout"] = DEFAULT_POLL_TIMEOUT
 
+    try:
+        max_tasks = int(float(settings.get("max_concurrent_tasks", DEFAULT_MAX_CONCURRENT_TASKS)))
+    except Exception:
+        max_tasks = DEFAULT_MAX_CONCURRENT_TASKS
+    settings["max_concurrent_tasks"] = min(max(1, max_tasks), MAX_CONCURRENT_TASKS_LIMIT)
+
     # 注意：GRSAI 上面已经强制 False，这里只处理非 GRSAI
     if provider != PROVIDER_GRSAI:
         settings["use_data_url_prefix"] = bool(settings.get("use_data_url_prefix", False))
@@ -371,6 +377,23 @@ def ssl_context():
 def unique_stamp():
     import uuid
     return "{}_{}".format(time.strftime("%Y%m%d_%H%M%S"), uuid.uuid4().hex[:6])
+
+
+def strip_empty_prompt_tail(text, field_label="材质指定"):
+    """删除提示词末尾没有填写内容的字段行（如结尾孤立的"材质指定："）。"""
+    lines = str(text or "").splitlines()
+
+    while lines:
+        last = lines[-1].strip()
+        if not last:
+            lines.pop()
+            continue
+        if last in (field_label, field_label + "：", field_label + ":"):
+            lines.pop()
+            continue
+        break
+
+    return "\n".join(lines).strip()
 
 
 def now_str_readable():

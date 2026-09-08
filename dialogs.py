@@ -47,7 +47,7 @@ except Exception:
     sp_export = None
 
 from PySide6 import QtWidgets, QtCore, QtGui
-from ai_view_to_paint.config import API_BASE, DEFAULT_MODEL, DEFAULT_OUTPUT_DIR, PROVIDER_GRSAI, PROVIDER_PRESETS, PROVIDER_RUNNINGHUB, RESULT_PATH, RUNNINGHUB_API_BASE, RUNNINGHUB_DEFAULT_SUBMIT_PATH, RUNNINGHUB_RESULT_PATH, RUNNINGHUB_TEXT_PATH, RUNNINGHUB_UPLOAD_BINARY, RUNNINGHUB_UPLOAD_DATA_URI, RUNNINGHUB_UPLOAD_PATH, SUBMIT_PATH
+from ai_view_to_paint.config import API_BASE, DEFAULT_MAX_CONCURRENT_TASKS, DEFAULT_MODEL, DEFAULT_OUTPUT_DIR, MAX_CONCURRENT_TASKS_LIMIT, PROVIDER_GRSAI, PROVIDER_PRESETS, PROVIDER_RUNNINGHUB, RESULT_PATH, RUNNINGHUB_API_BASE, RUNNINGHUB_DEFAULT_SUBMIT_PATH, RUNNINGHUB_RESULT_PATH, RUNNINGHUB_TEXT_PATH, RUNNINGHUB_UPLOAD_BINARY, RUNNINGHUB_UPLOAD_DATA_URI, RUNNINGHUB_UPLOAD_PATH, SUBMIT_PATH
 from ai_view_to_paint.utils import merge_plugin_settings, normalize_path_str
 from ai_view_to_paint.widgets import QLabelPreviewBox
 
@@ -55,7 +55,7 @@ class SettingsDialog(QtWidgets.QDialog):
     def __init__(self, settings_data=None, parent=None):
         super().__init__(parent)
         self.setWindowTitle("设置")
-        self.resize(560, 380)
+        self.resize(560, 430)
 
         self.settings_data = merge_plugin_settings(settings_data)
 
@@ -112,6 +112,18 @@ class SettingsDialog(QtWidgets.QDialog):
         output_layout.addWidget(self.output_dir_edit, 1)
         output_layout.addWidget(self.output_dir_btn, 0)
         self.form.addRow("输出目录", output_row)
+
+        self.max_tasks_spin = QtWidgets.QSpinBox()
+        self.max_tasks_spin.setRange(1, MAX_CONCURRENT_TASKS_LIMIT)
+        self.max_tasks_spin.setFixedWidth(90)
+        self.max_tasks_spin.setToolTip("允许同时进行的最大生成任务数量（接口为异步提交，可多任务并行）")
+        try:
+            self.max_tasks_spin.setValue(
+                int(self.settings_data.get("max_concurrent_tasks", DEFAULT_MAX_CONCURRENT_TASKS))
+            )
+        except Exception:
+            self.max_tasks_spin.setValue(DEFAULT_MAX_CONCURRENT_TASKS)
+        self.form.addRow("最大并发任务", self.max_tasks_spin)
 
         self.submit_path_edit = QtWidgets.QLineEdit(self.settings_data.get("submit_path", SUBMIT_PATH))
         self.result_path_edit = QtWidgets.QLineEdit(self.settings_data.get("result_path", RESULT_PATH))
@@ -273,6 +285,7 @@ class SettingsDialog(QtWidgets.QDialog):
                 "upload_mode", RUNNINGHUB_UPLOAD_DATA_URI),
             "default_model": self.model_edit.text().strip(),
             "output_dir": self.output_dir_edit.text().strip(),
+            "max_concurrent_tasks": int(self.max_tasks_spin.value()),
         })
 
 

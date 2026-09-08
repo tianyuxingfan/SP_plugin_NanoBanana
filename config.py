@@ -80,6 +80,23 @@ DEFAULT_POLL_INTERVAL = 1.5
 DEFAULT_POLL_TIMEOUT = 300
 
 
+# 同时进行的最大生成任务数（接口支持异步提交 + 轮询，可多任务并发）
+# 并发越高越容易触发上游限流/中断，默认取较稳的 3，可在设置界面上调
+DEFAULT_MAX_CONCURRENT_TASKS = 3
+
+
+# 两次"提交请求"之间的最小间隔（秒），用于多任务并发时错峰，避免上游中断
+DEFAULT_SUBMIT_MIN_INTERVAL = 0.8
+
+
+# 多视角模式单个视角最多尝试多少次（首次提交 + 自动重提），用于上游中断/超时等可重试错误
+# 3 = 首次 1 次 + 失败后最多重提 2 次
+MAX_GENERATE_ATTEMPTS = 3
+
+
+MAX_CONCURRENT_TASKS_LIMIT = 20
+
+
 DEFAULT_OUTPUT_DIR = os.path.expanduser("~/Pictures/sp_ai_outputs")
 
 
@@ -155,6 +172,7 @@ DEFAULT_SETTINGS = {
     "default_image_size": DEFAULT_IMAGE_SIZE,
     "poll_interval": DEFAULT_POLL_INTERVAL,
     "poll_timeout": DEFAULT_POLL_TIMEOUT,
+    "max_concurrent_tasks": DEFAULT_MAX_CONCURRENT_TASKS,
     "use_data_url_prefix": False,
     "output_dir": DEFAULT_OUTPUT_DIR,
 
@@ -193,37 +211,46 @@ MODE_UV_GUIDE = "UV贴图生成"
 MODE_PROMPT_ONLY = "提示词生成"
 
 
-DEFAULT_SINGLE_PROMPT = """根据当前模型视角图生成贴图效果，保持主体结构、轮廓与构图一致。
+DEFAULT_SINGLE_PROMPT = """重绘这张模型视角图的贴图效果。
+
+要求：
+1. 保持结构、轮廓、视角与构图不变
+2. 不改变主体比例，不新增或删减结构
 
 材质指定："""
 
 
-DEFAULT_SINGLE_REF_PROMPT = """参考输入中的参考图风格与材质表现，重绘当前模型视角图。
+DEFAULT_SINGLE_REF_PROMPT = """参考参考图的材质与风格，重绘第一张模型视角图。
+
+输入说明：第一张是模型视角图（需要重绘的主体），其余为参考图。
 
 要求：
-1. 严格保持当前模型视角图的结构、轮廓、视角与构图不变
-2. 参考参考图的材质、配色、细节和风格
-3. 不改变主体比例，不新增或删减主体结构
+1. 保持第一张图的结构、轮廓、视角与构图不变
+2. 参考后续参考图的材质、配色与风格
+3. 不改变主体比例，不新增或删减结构
 
 材质指定："""
 
 
-DEFAULT_MULTI_PROMPT = """根据当前模型视角图生成贴图效果，保持主体结构、轮廓、视角与构图一致。
+DEFAULT_MULTI_PROMPT = """重绘这张模型视角图的贴图效果（本图是模型的多个视角之一）。
 
 要求：
-1. 严格保持当前视角的结构、轮廓与构图不变
-2. 材质、配色与细节风格保持统一协调
-3. 不改变主体比例，不新增或删减主体结构
+1. 保持结构、轮廓、视角与构图不变
+2. 不改变主体比例，不新增或删减结构
+3. 材质与配色需与其他视角保持一致
 
 材质指定："""
 
 
-DEFAULT_MULTI_REF_PROMPT = """参考输入中的参考图风格与材质表现，重绘当前模型视角图。
+DEFAULT_MULTI_REF_PROMPT = """参考参考图的材质与风格，重绘第一张模型视角图。
+
+输入说明：第一张是模型视角图（需要重绘的主体），其余为参考图。
 
 要求：
-1. 严格保持当前模型视角图的结构、轮廓、视角与构图不变
-2. 参考参考图的材质、配色、细节和风格
-3. 不改变主体比例，不新增或删减主体结构
+1. 保持第一张图的结构、轮廓、视角与构图不变
+2. 参考后续参考图的材质、配色与风格
+3. 不改变主体比例，不新增或删减结构
+4. 材质与配色需与其他视角保持一致
 
 材质指定："""
 
@@ -272,7 +299,7 @@ DEFAULT_NORMAL_PROMPT = """根据输入贴图生成一张细节法线贴图（no
 DEFAULT_PROMPT_ONLY_PROMPT = ""
 
 
-DEFAULT_PROMPT_ONLY_REF_PROMPT = """请综合参考输入中的参考图，生成一致的材质、风格与细节效果。"""
+DEFAULT_PROMPT_ONLY_REF_PROMPT = """请综合输入中的参考图，生成材质、风格与细节一致的效果。"""
 
 
 MULTIVIEW_SET_4 = [
