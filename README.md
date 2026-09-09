@@ -2,8 +2,6 @@
 
 API 接口：https://grsai.com/zh
 
-API 接口：https://www.runninghub.cn/
-
 API eky 在设置界面填写即可
 
 插件放置位置，将整个文件夹放到这个路径中：C:\Users\用户名\Documents\Adobe\Adobe Substance 3D Painter\python\plugins

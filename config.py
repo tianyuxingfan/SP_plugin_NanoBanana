@@ -103,43 +103,6 @@ DEFAULT_OUTPUT_DIR = os.path.expanduser("~/Pictures/sp_ai_outputs")
 PROVIDER_GRSAI = "grsai"
 
 
-PROVIDER_RUNNINGHUB = "runninghub"
-
-
-RUNNINGHUB_API_BASE = "https://www.runninghub.cn"
-
-
-# 全能图片V2-图生图-官方稳定版（支持最多14张参考图、4K输出）
-# 官方文档: https://www.runninghub.cn/runninghub-api-doc-cn/api-448183224
-RUNNINGHUB_DEFAULT_SUBMIT_PATH = "/openapi/v2/rhart-image-n-g31-flash-official/image-to-image"
-
-
-# 全能图片V2-文生图-官方稳定版（用于提示词生成模式）
-RUNNINGHUB_TEXT_PATH = "/openapi/v2/rhart-image-n-g31-flash-official/text-to-image"
-
-
-# 旧的默认提交路径（低价渠道版，官方标注不稳定），保留用于自动迁移
-RUNNINGHUB_LEGACY_SUBMIT_PATH = "/openapi/v2/rhart-image-n-g31-flash/image-to-image"
-
-
-# imageUrls 数量上限：官方稳定版最多14张，其他渠道（如低价渠道版）最多10张
-RUNNINGHUB_MAX_IMAGES_OFFICIAL = 14
-
-RUNNINGHUB_MAX_IMAGES_DEFAULT = 10
-
-
-RUNNINGHUB_RESULT_PATH = "/openapi/v2/query"
-
-
-RUNNINGHUB_UPLOAD_PATH = "/openapi/v2/media/upload/binary"
-
-
-RUNNINGHUB_UPLOAD_DATA_URI = "data_uri"
-
-
-RUNNINGHUB_UPLOAD_BINARY = "upload_binary"
-
-
 PROVIDER_PRESETS = {
     PROVIDER_GRSAI: {
         "label": "GRSAI",
@@ -147,16 +110,6 @@ PROVIDER_PRESETS = {
         "submit_path": "/v1/api/generate",
         "result_path": "/v1/api/result",
         "auth_mode": "bearer",
-    },
-    PROVIDER_RUNNINGHUB: {
-        "label": "RunningHub",
-        "api_base": RUNNINGHUB_API_BASE,
-        "submit_path": RUNNINGHUB_DEFAULT_SUBMIT_PATH,
-        "result_path": RUNNINGHUB_RESULT_PATH,
-        "text_submit_path": RUNNINGHUB_TEXT_PATH,
-        "upload_path": RUNNINGHUB_UPLOAD_PATH,
-        "auth_mode": "bearer",
-        "upload_mode": RUNNINGHUB_UPLOAD_DATA_URI,
     },
 }
 
@@ -176,10 +129,6 @@ DEFAULT_SETTINGS = {
     "use_data_url_prefix": False,
     "output_dir": DEFAULT_OUTPUT_DIR,
 
-    "runninghub_upload_path": RUNNINGHUB_UPLOAD_PATH,
-    "runninghub_upload_mode": RUNNINGHUB_UPLOAD_DATA_URI,
-    "runninghub_text_path": RUNNINGHUB_TEXT_PATH,
-
     "provider_api_keys": {},
 }
 
@@ -190,6 +139,19 @@ PLUGIN_TITLE = "AI View To Paint"
 PANEL_OBJECT_NAME = "ai_view_to_paint_panel_v40"
 
 
+# 面板初始尺寸（Painter 会记住手动拖动后的布局，这里只影响重置布局后的默认值）
+PANEL_DEFAULT_W = 400
+
+
+PANEL_DEFAULT_H = 860
+
+
+PANEL_MIN_W = 320
+
+
+PANEL_MIN_H = 320
+
+
 THUMB_SIZE = 132
 
 
@@ -197,6 +159,66 @@ THUMB_GRID_W = 150
 
 
 THUMB_GRID_H = 150
+
+
+# 缩略图画廊是否按面板实际宽度自适应铺满（消除右侧多出来的空条）
+THUMB_FIT_TO_WIDTH = True
+
+
+# 单个格子的最大宽度 = 缩略图的「舒适上限」：格子涨到这个值还剩下空间，就再加一列
+THUMB_GRID_MAX_W = 176
+
+
+# 单个格子的最小宽度：列宽的地板，加列后低于这个值就不加（缩略图约 100 起）
+THUMB_GRID_MIN_W = 120
+
+
+# 格子边长与缩略图边长的差值（格子 150 -> 图 132）
+THUMB_CELL_PAD = 18
+
+
+# 强制固定列数，0 表示自动（推荐）。填 2 就是「永远两列」
+THUMB_FIXED_COLUMNS = 0
+
+
+# ---------------------------------------------------------------------------
+# 图片加载 / 缓存性能参数
+# ---------------------------------------------------------------------------
+
+# 后台解码图片的线程数（解码时直接降采样，不加载 4K 原图）
+IMAGE_LOAD_MAX_THREADS = 3
+
+
+# 缩略图异步加载：单批最多处理多少个，避免一次性打满线程池拖慢 UI
+THUMB_LOAD_BATCH = 8
+
+
+# 缩略图尺寸变化小于这个像素值就不重建图标（拖动面板宽度时的防抖阈值）
+THUMB_REFIT_MIN_DELTA = 8
+
+
+# 缩略图图标缓存上限（条），LRU 淘汰
+THUMB_ICON_CACHE_MAX = 800
+
+
+# 缩略图分辨率文本缓存上限（条）
+THUMB_RESOLUTION_CACHE_MAX = 800
+
+
+# 预览大图解码目标边长上限：超过就降采样，避免 4K 原图常驻内存
+PREVIEW_MAX_SIDE = 1600
+
+
+# 预览大图解码边长的量化步长（避免 label 尺寸每次微调都重新解码）
+PREVIEW_SIDE_STEP = 256
+
+
+# 预览大图缓存张数上限（LRU）
+PREVIEW_CACHE_MAX = 8
+
+
+# 预览大图缩放防抖（毫秒）：拖动面板时先快速显示，停手后再精修
+PREVIEW_RESIZE_DEBOUNCE_MS = 160
 
 
 MODE_SINGLE = "单视角生成"
@@ -385,6 +407,34 @@ PROJECTOR_VIEW_FIT_SCALE = 2.2
 
 
 PROJECTOR_DEPTH_SCALE = 3.0
+
+
+# 欧拉角 -> 旋转矩阵的内在旋转顺序。
+# 多视角 6 个预设都是单轴旋转，任意顺序结果一致，此值只影响"任意机位单视角"。
+# 若单视角出现镜像/歪斜，改成 "ZYX" 再试。
+PROJECTOR_EULER_ORDER = "XYZ"
+
+
+# 按视角槽位微调 gizmo 欧拉角（度）。用于吸收 Painter 版本差异。
+# 例：{"top": [0.0, 180.0, 0.0]}
+MULTIVIEW_SLOT_ROT_CALIB = {}
+
+
+# 按视角槽位微调贴图在平面内的 2D 旋转（度，走 UVTransformationParams.rotation）。
+# 如果某个视角贴图上下颠倒，把该槽位设成 180 即可，不用动 3D 旋转。
+MULTIVIEW_SLOT_UV_ROT = {}
+
+
+# 是否补偿"截图裁边不对称 / 裁主体"造成的图像中心偏移。
+# 量通常只有几个像素，默认关闭；若整体有系统性偏移可打开。
+PROJECTOR_APPLY_CENTER_OFFSET = False
+
+
+# 上面那个偏移写进 Projection3DParams.offset 时用的坐标系：
+#   "local" = gizmo 局部空间（先平移后旋转）
+#   "world" = 世界空间
+# Painter 的 gizmo offset 含义不明确，默认 local；对不上就改 world。
+PROJECTOR_OFFSET_SPACE = "local"
 
 
 UV_EXPORT_PRESET_NAME = "2D View"

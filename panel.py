@@ -15,7 +15,7 @@ import zlib
 import random
 import threading
 import queue as py_queue
-from collections import deque
+from collections import deque, OrderedDict
 from itertools import combinations
 import math
 
@@ -49,13 +49,38 @@ except Exception:
 
 from PySide6 import QtWidgets, QtCore, QtGui
 from ai_view_to_paint import config
+from ai_view_to_paint import projection as sp_projection
 from ai_view_to_paint.clients import build_image_client
-from ai_view_to_paint.config import ALLOWED_MODELS, DEFAULT_ATLAS_BG, DEFAULT_IMAGE_SIZE, DEFAULT_MAX_CONCURRENT_TASKS, DEFAULT_MODEL, DEFAULT_MULTI_PROMPT, DEFAULT_SUBMIT_MIN_INTERVAL, DEFAULT_MULTI_REF_PROMPT, DEFAULT_MULTI_TILE_SIZE, DEFAULT_NORMAL_PROMPT, DEFAULT_OUTPUT_DIR, DEFAULT_PROMPT_ONLY_PROMPT, DEFAULT_PROMPT_ONLY_REF_PROMPT, DEFAULT_SINGLE_PROMPT, DEFAULT_SINGLE_REF_PROMPT, DEFAULT_UV_GUIDE_PROMPT, DEFAULT_UV_GUIDE_REF_PROMPT, DEFAULT_UV_GUIDE_TILE_SIZE, ENABLE_HTTP_DEBUG_BODY, LOG_DEBUG, LOG_ERROR, LOG_INFO, LOG_WARN, MODE_MULTI, MODE_PROMPT_ONLY, MODE_SINGLE, MODE_UV_GUIDE, MULTIVIEW_ROT_PRESETS, MULTIVIEW_SET_4, MAX_CONCURRENT_TASKS_LIMIT, MAX_GENERATE_ATTEMPTS, MULTIVIEW_SET_6, PANEL_OBJECT_NAME, PLUGIN_TITLE, PROJECTOR_DEPTH_SCALE, PROJECTOR_GLOBAL_SCALE_MULTIPLIER, PROJECTOR_ROTATION_EULER_OFFSET, PROJECTOR_VIEW_FIT_SCALE, THUMB_GRID_H, THUMB_GRID_W, THUMB_SIZE, UV_EXPORT_PRESET_NAME
+from ai_view_to_paint.config import (
+    ALLOWED_MODELS, DEFAULT_ATLAS_BG, DEFAULT_IMAGE_SIZE, DEFAULT_MAX_CONCURRENT_TASKS,
+    DEFAULT_MODEL, DEFAULT_MULTI_PROMPT, DEFAULT_SUBMIT_MIN_INTERVAL, DEFAULT_MULTI_REF_PROMPT,
+    DEFAULT_MULTI_TILE_SIZE, DEFAULT_NORMAL_PROMPT, DEFAULT_OUTPUT_DIR, DEFAULT_PROMPT_ONLY_PROMPT,
+    DEFAULT_PROMPT_ONLY_REF_PROMPT, DEFAULT_SINGLE_PROMPT, DEFAULT_SINGLE_REF_PROMPT,
+    DEFAULT_UV_GUIDE_PROMPT, DEFAULT_UV_GUIDE_REF_PROMPT, DEFAULT_UV_GUIDE_TILE_SIZE,
+    ENABLE_HTTP_DEBUG_BODY, IMAGE_LOAD_MAX_THREADS, LOG_DEBUG, LOG_ERROR, LOG_INFO, LOG_WARN, MODE_MULTI, MODE_PROMPT_ONLY,
+    MODE_SINGLE, MODE_UV_GUIDE, MULTIVIEW_ROT_PRESETS, MULTIVIEW_SET_4, MAX_CONCURRENT_TASKS_LIMIT,
+    MAX_GENERATE_ATTEMPTS, MULTIVIEW_SET_6, PANEL_OBJECT_NAME, PLUGIN_TITLE, PROJECTOR_DEPTH_SCALE,
+    PREVIEW_CACHE_MAX, PREVIEW_MAX_SIDE, PREVIEW_SIDE_STEP, PROJECTOR_GLOBAL_SCALE_MULTIPLIER, PROJECTOR_ROTATION_EULER_OFFSET,
+    PROJECTOR_VIEW_FIT_SCALE, PROJECTOR_APPLY_CENTER_OFFSET, MULTIVIEW_SLOT_UV_ROT, PANEL_DEFAULT_H, PANEL_DEFAULT_W,
+    PANEL_MIN_H, PANEL_MIN_W, THUMB_CELL_PAD, THUMB_GRID_H, THUMB_GRID_W, THUMB_SIZE,
+    THUMB_ICON_CACHE_MAX, THUMB_LOAD_BATCH, THUMB_REFIT_MIN_DELTA, THUMB_RESOLUTION_CACHE_MAX,
+    UV_EXPORT_PRESET_NAME,
+)
 from ai_view_to_paint.dialogs import ReferenceImagesDialog, SettingsDialog
 from ai_view_to_paint.image_utils import build_multiview_atlas, load_pixmap_safe, normalize_square_contain_with_manifest, sanitize_png_bytes, split_single_result_by_manifest
 from ai_view_to_paint.log_utils import _emit_log, log_debug, set_log_level, set_ui_log_sink
 from ai_view_to_paint.utils import ensure_dir, get_image_size_safe, load_plugin_settings, merge_plugin_settings, normalize_path_str, now_str_readable, read_json, safe_remove, save_plugin_settings, strip_empty_prompt_tail, ui_join_paths, ui_path_text, unique_stamp, write_binary, write_json
-from ai_view_to_paint.widgets import PreviewImageLabel, ThumbIconOnlyDelegate, ThumbListWidget
+from ai_view_to_paint.widgets import (
+    ImageLoadSignals,
+    ImageLoadTask,
+    PreviewImageLabel,
+    ThumbIconOnlyDelegate,
+    ThumbListWidget,
+    THUMB_KIND_ROLE,
+    THUMB_PENDING_ROLE,
+    THUMB_RESOLUTION_ROLE,
+    read_image_scaled,
+)
 
 class AIGenPanel(QtWidgets.QWidget):
     def __init__(self, parent=None):
@@ -89,8 +114,44 @@ class AIGenPanel(QtWidgets.QWidget):
         self.thumb_size = QtCore.QSize(THUMB_SIZE, THUMB_SIZE)
         self.thumb_grid_size = QtCore.QSize(THUMB_GRID_W, THUMB_GRID_H)
 
-        self.setMinimumSize(360, 320)
-        self.resize(460, 860)
+        self.setMinimumSize(PANEL_MIN_W, PANEL_MIN_H)
+        self.resize(PANEL_DEFAULT_W, PANEL_DEFAULT_H)
+
+        # 面板宽度变化后缩略图尺寸会变，用防抖定时器重建已加载的缩略图
+        self._thumb_refit_timer = QtCore.QTimer(self)
+        self._thumb_refit_timer.setSingleShot(True)
+        self._thumb_refit_timer.setInterval(320)
+        self._thumb_refit_timer.timeout.connect(self.rebuild_all_thumb_icons)
+
+        # ------------------------------------------------------------------
+        # 图片加载：缓存 + 后台解码（点击预览不卡、图片多不卡的关键）
+        # ------------------------------------------------------------------
+        self._thumb_icon_cache = OrderedDict()
+        self._resolution_cache = OrderedDict()
+        self._preview_cache = OrderedDict()
+
+        # 后台解码线程池（只用于图片解码，不与生成任务抢线程）
+        self._image_pool = QtCore.QThreadPool(self)
+        self._image_pool.setMaxThreadCount(max(1, int(IMAGE_LOAD_MAX_THREADS)))
+
+        self._image_signals = ImageLoadSignals()
+        self._image_signals.finished.connect(self._on_image_loaded)
+
+        self._image_jobs = {}
+        self._image_job_seq = 0
+        self._image_inflight = 0
+        self._thumb_queue = deque()
+
+        # 缩略图加载分批处理：每轮只处理一小批，保证 UI 始终能响应
+        self._thumb_pump_timer = QtCore.QTimer(self)
+        self._thumb_pump_timer.setSingleShot(True)
+        self._thumb_pump_timer.setInterval(0)
+        self._thumb_pump_timer.timeout.connect(self._pump_thumb_queue)
+
+        # 切换预览记录时递增，用于丢弃过期的后台解码结果
+        self._preview_epoch = 0
+        # 正在解码中的预览图（pkey -> job_id），避免同一张重复提交
+        self._preview_pending = {}
 
         self._build_ui()
         set_ui_log_sink(self.append_ui_log_line)
@@ -440,6 +501,11 @@ class AIGenPanel(QtWidgets.QWidget):
         w.setWordWrap(False)
         w.setItemDelegate(ThumbIconOnlyDelegate(self.thumb_size, w))
 
+        # 所有格子同尺寸，告诉 Qt 不用逐项计算高度 —— 图片多时布局快很多
+        w.setUniformItemSizes(True)
+
+        w.thumb_metrics_changed.connect(self.on_thumb_metrics_changed)
+
         w.setDragEnabled(True)
         w.setDragDropMode(QtWidgets.QAbstractItemView.DragDropMode.DragOnly)
 
@@ -707,32 +773,236 @@ class AIGenPanel(QtWidgets.QWidget):
             painter.end()
         return QtGui.QIcon(canvas)
 
-    def make_thumb_icon(self, image_path):
-        pixmap = QtGui.QPixmap(image_path)
-        if pixmap.isNull():
-            return self.make_placeholder_icon("X")
+    # ------------------------------------------------------------------
+    # 图片解码 / 缓存 / 异步加载
+    # ------------------------------------------------------------------
 
-        pixmap = self.normalize_pixmap(pixmap)
+    def _file_stamp(self, path):
+        """文件指纹：路径 + 修改时间，内容变了缓存自动失效。"""
+        try:
+            mt = int(os.path.getmtime(path))
+        except Exception:
+            mt = 0
+        return "{}|{}".format(normalize_path_str(path), mt)
+
+    @staticmethod
+    def _cache_put(cache, key, value, max_items):
+        cache[key] = value
+        try:
+            cache.move_to_end(key)
+        except Exception:
+            pass
+        while len(cache) > max_items:
+            try:
+                cache.popitem(last=False)
+            except Exception:
+                break
+        return value
+
+    def thumb_cache_key(self, image_path, thumb_size=None):
+        size = thumb_size if thumb_size is not None else self.thumb_size
+        return (self._file_stamp(image_path), int(size.width()), int(size.height()))
+
+    def compose_thumb_pixmap(self, source, thumb_size=None):
+        """把任意尺寸图像合成为带底色的正方形缩略图画布。"""
+        size = thumb_size if thumb_size is not None else self.thumb_size
+
+        pixmap = source if isinstance(source, QtGui.QPixmap) else QtGui.QPixmap.fromImage(source)
+        if pixmap.isNull():
+            return None
+
         thumb = pixmap.scaled(
-            self.thumb_size,
+            size,
             QtCore.Qt.AspectRatioMode.KeepAspectRatio,
             QtCore.Qt.TransformationMode.SmoothTransformation
         )
 
-        canvas = QtGui.QPixmap(self.thumb_size)
+        canvas = QtGui.QPixmap(size)
         canvas.fill(QtGui.QColor("#2b2b2b"))
 
         painter = QtGui.QPainter(canvas)
         try:
-            x = int((self.thumb_size.width() - thumb.width()) / 2)
-            y = int((self.thumb_size.height() - thumb.height()) / 2)
+            x = int((size.width() - thumb.width()) / 2)
+            y = int((size.height() - thumb.height()) / 2)
             painter.drawPixmap(x, y, thumb)
             painter.setPen(QtGui.QColor("#555"))
-            painter.drawRect(0, 0, self.thumb_size.width() - 1, self.thumb_size.height() - 1)
+            painter.drawRect(0, 0, size.width() - 1, size.height() - 1)
         finally:
             painter.end()
 
-        return QtGui.QIcon(canvas)
+        return canvas
+
+    def make_thumb_icon(self, image_path):
+        """同步生成缩略图图标（带缓存）。只在「必须立刻出图」的单张场景使用。"""
+        key = self.thumb_cache_key(image_path)
+        hit = self._thumb_icon_cache.get(key)
+        if hit is not None:
+            try:
+                self._thumb_icon_cache.move_to_end(key)
+            except Exception:
+                pass
+            return hit
+
+        image, _ = read_image_scaled(image_path, target=self.thumb_size)
+        if image.isNull():
+            return self.make_placeholder_icon("X")
+
+        canvas = self.compose_thumb_pixmap(image, self.thumb_size)
+        if canvas is None:
+            return self.make_placeholder_icon("X")
+
+        icon = QtGui.QIcon(canvas)
+        self._cache_put(self._thumb_icon_cache, key, icon, THUMB_ICON_CACHE_MAX)
+        return icon
+
+    def _submit_image_job(self, image_path, target=None, max_side=None):
+        """把一次图片解码丢到后台线程池，返回 job_id。"""
+        self._image_job_seq += 1
+        job_id = self._image_job_seq
+
+        task = ImageLoadTask(
+            job_id,
+            image_path,
+            self._image_signals,
+            target=target,
+            max_side=max_side
+        )
+        self._image_inflight += 1
+        self._image_pool.start(task)
+        return job_id
+
+    def queue_thumb_load(self, list_widget, item, image_path):
+        """把某个 item 的缩略图排进异步加载队列（已排队 / 已完成则跳过）。"""
+        if item is None or not image_path:
+            return
+
+        try:
+            if item.data(THUMB_PENDING_ROLE):
+                return
+            item.setData(THUMB_PENDING_ROLE, 1)
+        except Exception:
+            return
+
+        self._thumb_queue.append((list_widget, item, image_path))
+        self._thumb_pump_timer.start()
+
+    def _pump_thumb_queue(self):
+        """每轮只处理一小批缩略图，保证界面始终能响应。"""
+        budget = max(1, int(THUMB_LOAD_BATCH))
+        max_inflight = max(2, int(IMAGE_LOAD_MAX_THREADS) * 2)
+
+        while self._thumb_queue and budget > 0:
+            if self._image_inflight >= max_inflight:
+                break
+
+            try:
+                list_widget, item, image_path = self._thumb_queue.popleft()
+            except Exception:
+                break
+
+            budget -= 1
+
+            # item 可能已经被删除（清库 / 删除记录）
+            try:
+                if item is None or item.listWidget() is None:
+                    continue
+            except RuntimeError:
+                continue
+
+            if not os.path.exists(image_path):
+                try:
+                    item.setIcon(self.make_placeholder_icon("X"))
+                    item.setData(THUMB_PENDING_ROLE, None)
+                except RuntimeError:
+                    pass
+                continue
+
+            key = self.thumb_cache_key(image_path)
+            hit = self._thumb_icon_cache.get(key)
+            if hit is not None:
+                try:
+                    self._thumb_icon_cache.move_to_end(key)
+                    item.setIcon(hit)
+                    item.setData(THUMB_PENDING_ROLE, None)
+                except RuntimeError:
+                    pass
+                continue
+
+            try:
+                size_snapshot = QtCore.QSize(self.thumb_size)
+                job_id = self._submit_image_job(image_path, target=size_snapshot)
+                self._image_jobs[job_id] = ("thumb", list_widget, item, image_path, size_snapshot)
+            except Exception:
+                try:
+                    item.setData(THUMB_PENDING_ROLE, None)
+                except RuntimeError:
+                    pass
+
+        if self._thumb_queue:
+            self._thumb_pump_timer.start()
+
+    def _on_image_loaded(self, job_id, path, image, orig_size):
+        """后台解码完成的统一回调（主线程）。"""
+        self._image_inflight = max(0, self._image_inflight - 1)
+
+        if orig_size is not None and orig_size.isValid():
+            stamp = self._file_stamp(path)
+            text = "{} × {}".format(orig_size.width(), orig_size.height())
+            self._cache_put(self._resolution_cache, stamp, text, THUMB_RESOLUTION_CACHE_MAX)
+
+        job = self._image_jobs.pop(job_id, None)
+
+        if job is not None and job[0] == "thumb":
+            self._apply_thumb_result(job, path, image)
+        elif job is not None and job[0] == "preview":
+            self._apply_preview_result(job, path, image)
+
+        if self._thumb_queue:
+            self._thumb_pump_timer.start()
+
+    def _apply_thumb_result(self, job, path, image):
+        _, list_widget, item, image_path, size_snapshot = job
+
+        try:
+            if item is None or item.listWidget() is None:
+                return
+        except RuntimeError:
+            return
+
+        cache_key = (self._file_stamp(image_path), size_snapshot.width(), size_snapshot.height())
+
+        if image is not None and not image.isNull():
+            canvas = self.compose_thumb_pixmap(image, size_snapshot)
+            if canvas is not None:
+                self._cache_put(
+                    self._thumb_icon_cache,
+                    cache_key,
+                    QtGui.QIcon(canvas),
+                    THUMB_ICON_CACHE_MAX
+                )
+
+        # 解码期间缩略图尺寸又变了（面板被拖动），按新尺寸重排一次，
+        # 避免最后落下的是旧尺寸图标
+        if size_snapshot != self.thumb_size:
+            try:
+                item.setData(THUMB_PENDING_ROLE, None)
+            except RuntimeError:
+                return
+            self.queue_thumb_load(list_widget, item, image_path)
+            return
+
+        if image is None or image.isNull():
+            icon = self.make_placeholder_icon("X")
+        else:
+            icon = self._thumb_icon_cache.get(cache_key)
+            if icon is None:
+                icon = self.make_placeholder_icon("X")
+
+        try:
+            item.setIcon(icon)
+            item.setData(THUMB_PENDING_ROLE, None)
+        except RuntimeError:
+            pass
 
     def current_screen(self, widget):
         try:
@@ -823,6 +1093,24 @@ class AIGenPanel(QtWidgets.QWidget):
         except Exception:
             pass
 
+        return None
+
+    def get_viewport_pixel_size(self):
+        """当前 3D 视口的像素尺寸 [W, H]。
+
+        投影平面的世界尺寸 = 像素尺寸 x (orthographic_height / 视口像素高)，
+        所以这个尺寸必须和截图时用到的 widget 是同一个。
+        """
+        try:
+            widget = self.find_viewport_widget()
+            if widget is None:
+                return None
+            w = int(widget.width())
+            h = int(widget.height())
+            if w > 0 and h > 0:
+                return [w, h]
+        except Exception:
+            pass
         return None
 
     def capture_viewport_widget(self):
@@ -971,6 +1259,7 @@ class AIGenPanel(QtWidgets.QWidget):
             "aperture": float(camera.aperture),
             "orthographic_height": float(camera.orthographic_height),
             "projection_type": camera.projection_type.name,
+            "viewport_size": self.get_viewport_pixel_size(),
         }
 
     def get_camera_state_safe(self):
@@ -1260,114 +1549,143 @@ class AIGenPanel(QtWidgets.QWidget):
 
         return [sx, sy, sz]
 
+    def _build_default_geometry(self):
+        """截图时的视口几何（像素尺寸 + 裁边矩形）。"""
+        viewport_size = self.get_viewport_pixel_size()
+        if not viewport_size:
+            return None
+        return {
+            "viewport_size": list(viewport_size),
+            "trim_rect": sp_projection.default_trim_rect(viewport_size),
+        }
+
+    def _geometry_from_camera_state(self, camera_state):
+        """从采集时记录的相机状态里恢复视口几何。"""
+        if not isinstance(camera_state, dict):
+            return None
+        viewport_size = camera_state.get("viewport_size")
+        if not viewport_size:
+            return None
+        try:
+            w = int(viewport_size[0])
+            h = int(viewport_size[1])
+        except Exception:
+            return None
+        if w <= 0 or h <= 0:
+            return None
+        return {
+            "viewport_size": [w, h],
+            "trim_rect": sp_projection.default_trim_rect([w, h]),
+        }
+
+    def _image_size_safe(self, image_path):
+        try:
+            w, h = get_image_size_safe(image_path)
+            if w > 0 and h > 0:
+                return [int(w), int(h)]
+        except Exception:
+            pass
+        return None
+
+    def _log_projection_anchor(self, slot_label, anchor):
+        try:
+            axes = anchor.get("gizmo_axes") or [[0, 0, 0]] * 3
+            self.log(
+                "投影锚点[{}] rot={} scale={:.4f}/{:.4f}/{:.4f} "
+                "plane={:.4f}x{:.4f} extent={:.4f}/{:.4f}/{:.4f} src={}".format(
+                    slot_label,
+                    [round(v, 2) for v in anchor.get("rotation", [])],
+                    anchor["scale"][0], anchor["scale"][1], anchor["scale"][2],
+                    anchor["world_size"][0], anchor["world_size"][1],
+                    anchor["bbox_extent"][0], anchor["bbox_extent"][1], anchor["bbox_extent"][2],
+                    anchor.get("size_source"),
+                ),
+                tag="PROJ"
+            )
+        except Exception:
+            pass
+
     def build_projection_anchor_from_camera_state(
             self,
             camera_state,
             image_path=None,
-            fallback_slot="front"
+            fallback_slot="front",
+            geometry=None,
+            result_size=None
     ):
         bbox = self.get_scene_bbox_safe()
         if bbox is None:
             raise RuntimeError("无法获取场景包围盒")
 
         center, radius = self._bbox_center_radius(bbox)
+        bbox_size = self._bbox_size_safe(bbox)
 
-        default_h_world = max(radius * PROJECTOR_VIEW_FIT_SCALE, 0.1)
-        view_h_world, depth_world, size_source = self._compute_view_height_from_camera(
+        if result_size is None:
+            result_size = self._image_size_safe(image_path)
+
+        rotation = sp_projection.slot_rotation(
+            fallback_slot,
+            camera_rotation=camera_state.get("rotation") if isinstance(camera_state, dict) else None
+        )
+
+        if geometry is None:
+            geometry = self._geometry_from_camera_state(camera_state) or self._build_default_geometry()
+
+        anchor = sp_projection.build_planar_anchor(
+            slot_name=fallback_slot,
+            rotation=rotation,
+            bbox_size=bbox_size,
+            bbox_center=center,
             camera_state=camera_state,
+            geometry=geometry,
+            result_size=result_size,
             radius=radius,
-            default_height=default_h_world
+            apply_center_offset=bool(PROJECTOR_APPLY_CENTER_OFFSET)
         )
+        anchor["source"] = "single_scene_bbox_normalized"
+        self._log_projection_anchor(fallback_slot, anchor)
+        return anchor
 
-        rotation = self._convert_camera_rotation_to_projector_rotation(
-            camera_rotation=camera_state.get("rotation") if isinstance(camera_state, dict) else None,
-            fallback_slot=fallback_slot
-        )
-
-        aspect = self._get_image_aspect_safe(image_path, default=1.0)
-        view_w_world = max(view_h_world * aspect, 0.1)
-
-        proj_scale = self._world_to_projector_scale([
-            view_w_world,
-            view_h_world,
-            depth_world
-        ])
-
-        return {
-            "offset": [0.0, 0.0, 0.0],
-            "rotation": rotation,
-            "scale": proj_scale,
-            "target": [float(center[0]), float(center[1]), float(center[2])],
-            "aspect": float(view_w_world / max(view_h_world, 1e-6)),
-            "radius": float(radius),
-            "source": "single_scene_bbox_normalized",
-            "size_source": size_source,
-            "world_size": [float(view_w_world), float(view_h_world), float(depth_world)],
-        }
-
-    def build_projection_anchor_for_slot(self, slot_name, image_path=None, camera_state=None):
-        aspect = self._get_image_aspect_safe(image_path, default=1.0)
-
+    def build_projection_anchor_for_slot(
+            self,
+            slot_name,
+            image_path=None,
+            camera_state=None,
+            geometry=None,
+            result_size=None
+    ):
         bbox = self.get_scene_bbox_safe()
         if bbox is None:
             raise RuntimeError("无法获取场景包围盒")
 
         center, radius = self._bbox_center_radius(bbox)
+        bbox_size = self._bbox_size_safe(bbox)
 
-        base_rot = MULTIVIEW_ROT_PRESETS.get(slot_name, [0.0, 0.0, 0.0])
-        rotation = self._apply_projector_rotation_offset(base_rot)
+        if result_size is None:
+            result_size = self._image_size_safe(image_path)
 
-        default_h_world = max(radius * PROJECTOR_VIEW_FIT_SCALE, 0.1)
-        view_h_world = default_h_world
-        depth_world = max(radius * PROJECTOR_DEPTH_SCALE, 0.1)
-        size_source = "slot_bbox_default"
+        # 多视角一律用槽位预设角度（相机在采集时就是按这个角度摆的），
+        # 不再直接吃相机欧拉角，避免 tap_F 之后数值漂移。
+        rotation = sp_projection.slot_rotation(slot_name)
 
-        try:
-            if isinstance(camera_state, dict):
-                projection_type = str(camera_state.get("projection_type", "") or "").lower()
+        if geometry is None:
+            geometry = self._geometry_from_camera_state(camera_state) or self._build_default_geometry()
 
-                if "ortho" in projection_type:
-                    ortho_h = float(camera_state.get("orthographic_height") or 0.0)
-                    if ortho_h > 1e-6:
-                        view_h_world = ortho_h
-                        size_source = "slot_camera_ortho"
-                    depth_world = max(radius * PROJECTOR_DEPTH_SCALE, view_h_world, 0.1)
-                else:
-                    dist = float(camera_state.get("focus_distance") or 0.0)
-                    if dist <= 1e-6:
-                        dist = max(radius * 2.4, 0.1)
-
-                    fov_deg = float(camera_state.get("field_of_view") or 35.0)
-                    fov_deg = self._clamp(fov_deg, 1.0, 175.0)
-                    tmp_h = 2.0 * dist * math.tan(math.radians(fov_deg) * 0.5)
-
-                    if tmp_h > 1e-6 and math.isfinite(tmp_h):
-                        view_h_world = tmp_h
-                        size_source = "slot_camera_perspective"
-
-                    depth_world = max(dist * 2.0, radius * 1.5, 0.1)
-        except Exception:
-            pass
-
-        view_w_world = max(view_h_world * aspect, 0.1)
-        proj_scale = self._world_to_projector_scale([
-            view_w_world,
-            view_h_world,
-            depth_world
-        ])
-
-        return {
-            "offset": [0.0, 0.0, 0.0],
-            "rotation": rotation,
-            "scale": proj_scale,
-            "target": [float(center[0]), float(center[1]), float(center[2])],
-            "aspect": float(aspect),
-            "radius": float(radius),
-            "source": "multiview_scene_bbox_normalized",
-            "size_source": size_source,
-            "slot_name": slot_name,
-            "world_size": [float(view_w_world), float(view_h_world), float(depth_world)],
-        }
+        anchor = sp_projection.build_planar_anchor(
+            slot_name=slot_name,
+            rotation=rotation,
+            bbox_size=bbox_size,
+            bbox_center=center,
+            camera_state=camera_state,
+            geometry=geometry,
+            result_size=result_size,
+            radius=radius,
+            apply_center_offset=bool(PROJECTOR_APPLY_CENTER_OFFSET)
+        )
+        anchor["source"] = "multiview_scene_bbox_normalized"
+        anchor["slot_name"] = slot_name
+        self._log_projection_anchor(slot_name, anchor)
+        return anchor
 
     def save_capture_record(
             self,
@@ -1451,14 +1769,160 @@ class AIGenPanel(QtWidgets.QWidget):
 
         return "\n".join(lines)
 
+    def describe_thumb_kind(self, record):
+        """缩略图左上角角标：简短类型标签（空间有限，控制在 3 个字左右）。"""
+        if record.get("is_normal_result"):
+            return "法线"
+
+        if record.get("is_uvguide_input") or record.get("is_uv_result") or record.get("mode") == MODE_UV_GUIDE:
+            return "UV"
+
+        if record.get("is_multiview_group") or record.get("is_multiview_group_result") \
+                or record.get("mode") == MODE_MULTI:
+            return "多视角"
+
+        if record.get("mode") == MODE_PROMPT_ONLY:
+            return "提示词"
+
+        if record.get("mode") == MODE_SINGLE:
+            return "单视角"
+
+        if record.get("type") == "result":
+            return "结果"
+
+        if record.get("camera_state"):
+            return "单视角"
+
+        return "截图"
+
+    def image_resolution_text(self, image_path):
+        """缩略图右上角角标：图片原始像素分辨率。
+
+        只读文件头，不解码整图，并按「路径 + 修改时间」缓存，
+        避免刷新图库时每张图都重复读一次磁盘。
+        """
+        try:
+            if not image_path:
+                return ""
+
+            stamp = self._file_stamp(image_path)
+            hit = self._resolution_cache.get(stamp)
+            if hit is not None:
+                try:
+                    self._resolution_cache.move_to_end(stamp)
+                except Exception:
+                    pass
+                return hit
+
+            reader = QtGui.QImageReader(image_path)
+            size = reader.size()
+            if size is None or size.width() <= 0 or size.height() <= 0:
+                return ""
+
+            text = "{} × {}".format(size.width(), size.height())
+            self._cache_put(self._resolution_cache, stamp, text, THUMB_RESOLUTION_CACHE_MAX)
+            return text
+        except Exception:
+            return ""
+
+    def fit_thumb_lists(self):
+        """让两个画廊按当前可用宽度重算格子尺寸。"""
+        for list_widget in (getattr(self, "capture_list", None), getattr(self, "result_list", None)):
+            if list_widget is None:
+                continue
+            try:
+                list_widget.apply_fit_layout()
+            except Exception:
+                pass
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.fit_thumb_lists()
+
+    def on_thumb_metrics_changed(self, icon_size):
+        """缩略图尺寸随面板宽度变化，重建已加载的图标（防抖 + 增量判断）。"""
+        try:
+            if isinstance(icon_size, QtCore.QSize) and not icon_size.isEmpty():
+                self.thumb_size = QtCore.QSize(icon_size)
+        except Exception:
+            pass
+        self._thumb_refit_timer.start()
+
+    def rebuild_all_thumb_icons(self):
+        """按新的缩略图尺寸重建图标：全部走异步队列，分批进行不阻塞 UI。"""
+        grid = self.current_thumb_grid_size()
+        last_grid = getattr(self, "_thumb_last_grid", None)
+
+        if last_grid is not None and grid == last_grid:
+            return
+
+        delta = 0
+        if last_grid is not None:
+            delta = max(
+                abs(grid.width() - last_grid.width()),
+                abs(grid.height() - last_grid.height())
+            )
+
+        for list_widget in (getattr(self, "capture_list", None), getattr(self, "result_list", None)):
+            if list_widget is None:
+                continue
+
+            for i in range(list_widget.count()):
+                item = list_widget.item(i)
+                if item is None:
+                    continue
+
+                # 格子尺寸变了，item 的 sizeHint 必须跟着变，
+                # 否则 gridSize 与 sizeHint 打架，列表会不停重排（越用越卡）
+                try:
+                    if item.sizeHint() != grid:
+                        item.setSizeHint(grid)
+                except Exception:
+                    pass
+
+        self._thumb_last_grid = grid
+
+        # 只抖了一两像素就没必要把上百张图全部重新解码
+        if delta and delta < THUMB_REFIT_MIN_DELTA:
+            return
+
+        for list_widget in (getattr(self, "capture_list", None), getattr(self, "result_list", None)):
+            if list_widget is None:
+                continue
+
+            for i in range(list_widget.count()):
+                item = list_widget.item(i)
+                if item is None:
+                    continue
+
+                record = item.data(QtCore.Qt.ItemDataRole.UserRole)
+                path = ""
+                if isinstance(record, dict):
+                    path = record.get("result_path") or record.get("capture_path") or ""
+
+                # 尺寸变了，之前排队 / 解码中的结果作废，重新排一次
+                try:
+                    item.setData(THUMB_PENDING_ROLE, None)
+                except Exception:
+                    pass
+
+                self.queue_thumb_load(list_widget, item, path)
+
     def create_thumb_item(self, record, image_path, lazy_icon=False, lazy_text="AI"):
         item = QtWidgets.QListWidgetItem()
         item.setText("")
         item.setToolTip(self.record_tooltip(record))
         item.setIcon(self.make_placeholder_icon(lazy_text) if lazy_icon else self.make_thumb_icon(image_path))
         item.setData(QtCore.Qt.ItemDataRole.UserRole, record)
-        item.setSizeHint(self.thumb_grid_size)
+        item.setData(THUMB_KIND_ROLE, self.describe_thumb_kind(record))
+        item.setData(THUMB_RESOLUTION_ROLE, self.image_resolution_text(image_path))
+        item.setSizeHint(self.current_thumb_grid_size())
         return item
+
+    def current_thumb_grid_size(self):
+        """按当前缩略图尺寸推导格子尺寸（格子 = 缩略图 + 四周留白）。"""
+        side = max(32, int(self.thumb_size.width()) + int(THUMB_CELL_PAD))
+        return QtCore.QSize(side, side)
 
     def add_capture_item(self, record, select=False, prepend=True, lazy_icon=False):
         image_path = record.get("capture_path")
@@ -1480,6 +1944,9 @@ class AIGenPanel(QtWidgets.QWidget):
         else:
             self.capture_list.addItem(item)
 
+        if lazy_icon:
+            self.queue_thumb_load(self.capture_list, item, image_path)
+
         if select:
             self.capture_list.setCurrentItem(item)
 
@@ -1497,6 +1964,9 @@ class AIGenPanel(QtWidgets.QWidget):
         else:
             self.result_list.addItem(item)
 
+        if lazy_icon:
+            self.queue_thumb_load(self.result_list, item, image_path)
+
         if select:
             self.result_list.setCurrentItem(item)
 
@@ -1512,11 +1982,24 @@ class AIGenPanel(QtWidgets.QWidget):
             return record.get("result_path")
         return record.get("capture_path")
 
-    def update_preview_info(self, record, image_path):
+    def format_pixmap_resolution(self, pixmap):
+        """预览图右上角角标：图片实际像素分辨率。"""
+        if pixmap is None or pixmap.isNull():
+            return ""
+        return "{} × {}".format(pixmap.width(), pixmap.height())
+
+    def update_preview_info(self, record, image_path, pixmap=None, resolution=None):
         parts = []
 
         if record.get("time"):
             parts.append("时间: {}".format(record.get("time", "")))
+
+        if not resolution:
+            resolution = self.format_pixmap_resolution(pixmap)
+        if not resolution:
+            resolution = self.image_resolution_text(image_path)
+        if resolution:
+            parts.append("分辨率: {}".format(resolution))
 
         if record.get("is_normal_result"):
             parts.append("类型: 法线结果")
@@ -1566,21 +2049,133 @@ class AIGenPanel(QtWidgets.QWidget):
 
         self.preview_info_label.setText("\n".join(parts))
 
+    def _preview_target_side(self):
+        """预览图的解码边长：按控件实际大小取，量化后便于命中缓存。"""
+        try:
+            w = self.preview_image.width()
+            h = self.preview_image.height()
+        except Exception:
+            w, h = 800, 600
+
+        side = max(int(w), int(h), 640)
+        side = min(PREVIEW_MAX_SIDE, side)
+
+        step = max(64, int(PREVIEW_SIDE_STEP))
+        side = int(math.ceil(float(side) / step) * step)
+        return max(step, side)
+
+    def _preview_placeholder_pixmap(self, record):
+        """高清图还没解码完时，先用列表里的缩略图顶上（模糊但有即时反馈）。"""
+        try:
+            list_widget = self.result_list if record.get("type") == "result" else self.capture_list
+            item = list_widget.currentItem()
+            if item is None:
+                return None
+
+            rec = item.data(QtCore.Qt.ItemDataRole.UserRole) or {}
+            if rec.get("meta_path") != record.get("meta_path"):
+                return None
+
+            icon = item.icon()
+            if isinstance(icon, QtGui.QIcon) and not icon.isNull():
+                return icon.pixmap(self.thumb_size)
+        except Exception:
+            pass
+        return None
+
+    def _preview_fallback_pixmap(self, stamp):
+        """缓存里同图的其它尺寸版本也能拿来先用（比缩略图清晰）。"""
+        best = None
+        best_side = 0
+        try:
+            for (cache_stamp, side), pixmap in self._preview_cache.items():
+                if cache_stamp != stamp or pixmap is None:
+                    continue
+                if side > best_side:
+                    best_side = side
+                    best = pixmap
+        except Exception:
+            return None
+        return best
+
     def preview_record(self, record):
+        """显示预览：命中缓存直接出图，未命中先占位再后台解码，绝不阻塞 UI。"""
         image_path = self._record_preview_path(record)
+
+        self._preview_epoch += 1
+        epoch = self._preview_epoch
+
         if not image_path or not os.path.exists(image_path):
             self.clear_preview()
             return
 
-        pixmap = QtGui.QPixmap(image_path)
-        if pixmap.isNull():
+        self.current_preview_record = record
+
+        stamp = self._file_stamp(image_path)
+        side = self._preview_target_side()
+        pkey = (stamp, side)
+
+        cached = self._preview_cache.get(pkey)
+        if cached is not None and not cached.isNull():
+            try:
+                self._preview_cache.move_to_end(pkey)
+            except Exception:
+                pass
+            self._preview_apply_pixmap(cached)
+            self.update_preview_info(record, image_path, resolution=self._resolution_cache.get(stamp))
+            return
+
+        # 未命中：先用已有版本 / 缩略图顶上，再后台解码高清图
+        placeholder = self._preview_fallback_pixmap(stamp) or self._preview_placeholder_pixmap(record)
+        if placeholder is not None and not placeholder.isNull():
+            self._preview_apply_pixmap(placeholder)
+        else:
+            self.preview_image.clear_source_pixmap()
+            self.preview_image.setText("加载中…")
+
+        self.update_preview_info(record, image_path, resolution=self._resolution_cache.get(stamp))
+
+        try:
+            if pkey in self._preview_pending:
+                return
+            job_id = self._submit_image_job(image_path, max_side=side)
+            self._image_jobs[job_id] = ("preview", image_path, record, epoch, pkey)
+            self._preview_pending[pkey] = job_id
+        except Exception as e:
+            self.preview_image.clear_source_pixmap()
+            self.preview_info_label.setText("预览加载失败: {}".format(e))
+
+    def _preview_apply_pixmap(self, pixmap):
+        self.preview_image.set_source_pixmap(pixmap)
+        # 角标只画在截图 / 结果列表的缩略图上，预览大图不画
+        self.preview_image.clear_overlay_badges()
+
+    def _apply_preview_result(self, job, path, image):
+        _, image_path, record, epoch, pkey = job
+
+        self._preview_pending.pop(pkey, None)
+
+        # 无论是否还是当前显示的那张，解码结果都进缓存，来回切换才能秒开
+        if image is not None and not image.isNull():
+            pixmap = QtGui.QPixmap.fromImage(image)
+            if not pixmap.isNull():
+                self._cache_put(self._preview_cache, pkey, pixmap, PREVIEW_CACHE_MAX)
+            else:
+                pixmap = None
+        else:
+            pixmap = None
+
+        # 用户已经切到别的图了，这次结果只入缓存、不往界面上贴
+        if epoch != self._preview_epoch:
+            return
+
+        if pixmap is None:
             self.preview_image.clear_source_pixmap()
             self.preview_info_label.setText("图片无法解码：{}".format(image_path))
             return
 
-        self.current_preview_record = record
-        self.preview_image.set_source_pixmap(self.normalize_pixmap(pixmap))
-        self.update_preview_info(record, image_path)
+        self._preview_apply_pixmap(pixmap)
+        self.update_preview_info(record, image_path, resolution=self._resolution_cache.get(self._file_stamp(path)))
 
     def open_record_external(self, record):
         image_path = self._record_preview_path(record)
@@ -1792,6 +2387,8 @@ class AIGenPanel(QtWidgets.QWidget):
             self._suppress_tab_clear = False
 
     def on_preview_tab_changed(self, index):
+        self.fit_thumb_lists()
+
         if getattr(self, "_suppress_tab_clear", False):
             return
 
@@ -1924,6 +2521,12 @@ class AIGenPanel(QtWidgets.QWidget):
 
     def reload_galleries(self, log_message=True):
         try:
+            # 旧队列 / 旧任务全部作废，避免给已删除的 item 做无用功
+            self._thumb_queue.clear()
+            self._image_jobs.clear()
+            self._preview_pending.clear()
+            self._preview_epoch += 1
+
             output_dir = self.current_output_dir(create=True)
             self.capture_list.clear()
             self.result_list.clear()
@@ -1937,7 +2540,8 @@ class AIGenPanel(QtWidgets.QWidget):
                     if not isinstance(record, dict):
                         continue
                     record["meta_path"] = json_path
-                    self.add_capture_item(record, select=False, prepend=False, lazy_icon=False)
+                    # 先插占位图标，真实缩略图后台分批解码，几百张也不会卡住界面
+                    self.add_capture_item(record, select=False, prepend=False, lazy_icon=True)
                 except Exception as e:
                     self.log("读取截图记录失败 {}: {}".format(json_path, e), level=LOG_WARN, tag="GALLERY")
 
@@ -1947,7 +2551,7 @@ class AIGenPanel(QtWidgets.QWidget):
                     if not isinstance(record, dict):
                         continue
                     record["meta_path"] = json_path
-                    self.add_result_item(record, select=False, prepend=False, lazy_icon=False)
+                    self.add_result_item(record, select=False, prepend=False, lazy_icon=True)
                 except Exception as e:
                     self.log("读取结果记录失败 {}: {}".format(json_path, e), level=LOG_WARN, tag="GALLERY")
 
@@ -2063,6 +2667,7 @@ class AIGenPanel(QtWidgets.QWidget):
         output_dir = self.current_output_dir(create=True)
         defs = self.current_multiview_defs()
         original_camera = self.get_camera_state_safe()
+        viewport_geometry = self._build_default_geometry()
 
         stamp = unique_stamp()
         views = []
@@ -2099,6 +2704,7 @@ class AIGenPanel(QtWidgets.QWidget):
                     "capture_path": view_path,
                     "camera_state": final_camera_state,
                     "single_view_manifest": view_manifest,
+                    "geometry": viewport_geometry,
                 })
 
         finally:
@@ -2820,6 +3426,7 @@ class AIGenPanel(QtWidgets.QWidget):
                     "raw_result_path": "",
                     "camera_state": view.get("camera_state"),
                     "source_capture_path": view.get("capture_path"),
+                    "geometry": view.get("geometry"),
                 }
 
             except Exception as e:
@@ -3619,7 +4226,13 @@ class AIGenPanel(QtWidgets.QWidget):
             resource_id
         )
 
-    def make_planar_params_for_slot(self, slot_name, anchor=None):
+    def make_planar_params_for_slot(self, slot_name, anchor=None, uv_rotation=None):
+        if uv_rotation is None:
+            try:
+                uv_rotation = float((MULTIVIEW_SLOT_UV_ROT or {}).get(slot_name, 0.0))
+            except Exception:
+                uv_rotation = 0.0
+
         if anchor is not None:
             offset = list(anchor.get("offset", [0.0, 0.0, 0.0]))
             rotation = list(anchor.get("rotation", MULTIVIEW_ROT_PRESETS.get(slot_name, [0.0, 0.0, 0.0])))
@@ -3659,13 +4272,13 @@ class AIGenPanel(QtWidgets.QWidget):
             uv_transformation=sp_layerstack.UVTransformationParams(
                 scale_mode=sp_layerstack.ScaleMode.Factors,
                 scale=[1.0, 1.0],
-                rotation=0.0,
+                rotation=float(uv_rotation),
                 offset=[0.0, 0.0],
             ),
             projection_3d=projection_3d
         )
 
-    def create_multiview_fill_layer(self, parent_group, slot_name, slot_label, resource_id, camera_state=None, image_path=None):
+    def create_multiview_fill_layer(self, parent_group, slot_name, slot_label, resource_id, camera_state=None, image_path=None, geometry=None):
         pos = sp_layerstack.InsertPosition.inside_node(
             parent_group,
             sp_layerstack.NodeStack.Substack
@@ -3678,7 +4291,8 @@ class AIGenPanel(QtWidgets.QWidget):
         anchor = self.build_projection_anchor_for_slot(
             slot_name=slot_name,
             image_path=image_path,
-            camera_state=camera_state
+            camera_state=camera_state,
+            geometry=geometry
         )
         fill.set_projection_parameters(self.make_planar_params_for_slot(slot_name, anchor=anchor))
         return fill
@@ -3709,6 +4323,7 @@ class AIGenPanel(QtWidgets.QWidget):
                 "slot_label": slot_label,
                 "camera_state": camera_state,
                 "result_path": result_path,
+                "geometry": tile.get("geometry"),
             }
 
         if not imported_by_slot:
@@ -3737,7 +4352,8 @@ class AIGenPanel(QtWidgets.QWidget):
                     slot_label=slot_label,
                     resource_id=info["resource"].identifier(),
                     camera_state=info.get("camera_state"),
-                    image_path=info.get("result_path")
+                    image_path=info.get("result_path"),
+                    geometry=info.get("geometry")
                 )
 
         return created_group

@@ -47,7 +47,7 @@ except Exception:
     sp_export = None
 
 from PySide6 import QtWidgets, QtCore, QtGui
-from ai_view_to_paint.config import ALLOWED_MODELS, DEFAULT_IMAGE_SIZE, DEFAULT_MAX_CONCURRENT_TASKS, DEFAULT_MODEL, DEFAULT_OUTPUT_DIR, DEFAULT_POLL_INTERVAL, DEFAULT_POLL_TIMEOUT, DEFAULT_SETTINGS, MAX_CONCURRENT_TASKS_LIMIT, PROVIDER_GRSAI, PROVIDER_PRESETS, PROVIDER_RUNNINGHUB, RESULT_PATH, RUNNINGHUB_DEFAULT_SUBMIT_PATH, RUNNINGHUB_LEGACY_SUBMIT_PATH, RUNNINGHUB_RESULT_PATH, RUNNINGHUB_TEXT_PATH, RUNNINGHUB_UPLOAD_BINARY, RUNNINGHUB_UPLOAD_DATA_URI, RUNNINGHUB_UPLOAD_PATH, SUBMIT_PATH
+from ai_view_to_paint.config import ALLOWED_MODELS, DEFAULT_IMAGE_SIZE, DEFAULT_MAX_CONCURRENT_TASKS, DEFAULT_MODEL, DEFAULT_OUTPUT_DIR, DEFAULT_POLL_INTERVAL, DEFAULT_POLL_TIMEOUT, DEFAULT_SETTINGS, MAX_CONCURRENT_TASKS_LIMIT, PROVIDER_GRSAI, PROVIDER_PRESETS, RESULT_PATH, SUBMIT_PATH
 
 def parse_sse_data_json_lines(text):
     events = []
@@ -211,6 +211,11 @@ def merge_plugin_settings(data=None):
     if isinstance(data, dict):
         settings.update(data)
 
+    # RunningHub 平台已移除，旧配置里残留的键直接丢弃（下次保存时自动写回干净配置）
+    for key in list(settings.keys()):
+        if str(key).startswith("runninghub"):
+            settings.pop(key, None)
+
     provider = str(settings.get("provider", PROVIDER_GRSAI) or PROVIDER_GRSAI).strip()
     if provider not in PROVIDER_PRESETS:
         provider = PROVIDER_GRSAI
@@ -223,31 +228,20 @@ def merge_plugin_settings(data=None):
     settings["auth_mode"] = str(settings.get("auth_mode", preset.get("auth_mode", "bearer")) or "bearer").strip().lower()
 
     if provider == PROVIDER_GRSAI:
+        # GRSAI 的接口路径固定，强制写回，避免历史配置里残留其它平台的路径
         settings["submit_path"] = SUBMIT_PATH
         settings["result_path"] = RESULT_PATH
         settings["use_data_url_prefix"] = False
     else:
-        submit_path = normalize_api_path(
+        settings["submit_path"] = normalize_api_path(
             settings.get("submit_path"),
             preset.get("submit_path", SUBMIT_PATH)
         )
-
-        # 兼容历史配置：
-        # 1) submit_path 缺失时默认值来自 GRSAI（/v1/api/generate），对 RunningHub 无效；
-        # 2) 旧默认路径（低价渠道版，不稳定）自动迁移到官方稳定版；
-        # 3) 用户自定义过的其他路径保持不变
-        if submit_path in ("", SUBMIT_PATH, RUNNINGHUB_LEGACY_SUBMIT_PATH):
-            submit_path = preset.get("submit_path", RUNNINGHUB_DEFAULT_SUBMIT_PATH)
-
-        settings["submit_path"] = submit_path
-
-        result_path = normalize_api_path(
+        settings["result_path"] = normalize_api_path(
             settings.get("result_path"),
             preset.get("result_path", RESULT_PATH)
         )
-        if result_path in ("", RESULT_PATH):
-            result_path = preset.get("result_path", RUNNINGHUB_RESULT_PATH)
-        settings["result_path"] = result_path
+        settings["use_data_url_prefix"] = bool(settings.get("use_data_url_prefix", False))
 
     default_model = str(settings.get("default_model", DEFAULT_MODEL) or DEFAULT_MODEL).strip()
     if default_model not in ALLOWED_MODELS:
@@ -277,30 +271,6 @@ def merge_plugin_settings(data=None):
     except Exception:
         max_tasks = DEFAULT_MAX_CONCURRENT_TASKS
     settings["max_concurrent_tasks"] = min(max(1, max_tasks), MAX_CONCURRENT_TASKS_LIMIT)
-
-    # 注意：GRSAI 上面已经强制 False，这里只处理非 GRSAI
-    if provider != PROVIDER_GRSAI:
-        settings["use_data_url_prefix"] = bool(settings.get("use_data_url_prefix", False))
-
-    settings["runninghub_upload_path"] = normalize_api_path(
-        settings.get("runninghub_upload_path"),
-        preset.get("upload_path", RUNNINGHUB_UPLOAD_PATH)
-    )
-
-    settings["runninghub_text_path"] = normalize_api_path(
-        settings.get("runninghub_text_path"),
-        preset.get("text_submit_path", RUNNINGHUB_TEXT_PATH)
-    )
-
-    upload_mode = str(
-        settings.get("runninghub_upload_mode", preset.get("upload_mode", RUNNINGHUB_UPLOAD_DATA_URI)) or
-        RUNNINGHUB_UPLOAD_DATA_URI
-    ).strip().lower()
-
-    if upload_mode not in (RUNNINGHUB_UPLOAD_DATA_URI, RUNNINGHUB_UPLOAD_BINARY):
-        upload_mode = RUNNINGHUB_UPLOAD_DATA_URI
-
-    settings["runninghub_upload_mode"] = upload_mode
 
     provider_api_keys = settings.get("provider_api_keys", {})
     if not isinstance(provider_api_keys, dict):

@@ -47,9 +47,9 @@ except Exception:
     sp_export = None
 
 from PySide6 import QtWidgets, QtCore, QtGui
-from ai_view_to_paint.config import API_BASE, DEFAULT_MAX_CONCURRENT_TASKS, DEFAULT_MODEL, DEFAULT_OUTPUT_DIR, MAX_CONCURRENT_TASKS_LIMIT, PROVIDER_GRSAI, PROVIDER_PRESETS, PROVIDER_RUNNINGHUB, RESULT_PATH, RUNNINGHUB_API_BASE, RUNNINGHUB_DEFAULT_SUBMIT_PATH, RUNNINGHUB_RESULT_PATH, RUNNINGHUB_TEXT_PATH, RUNNINGHUB_UPLOAD_BINARY, RUNNINGHUB_UPLOAD_DATA_URI, RUNNINGHUB_UPLOAD_PATH, SUBMIT_PATH
+from ai_view_to_paint.config import API_BASE, DEFAULT_MAX_CONCURRENT_TASKS, DEFAULT_MODEL, DEFAULT_OUTPUT_DIR, MAX_CONCURRENT_TASKS_LIMIT, PREVIEW_MAX_SIDE, PROVIDER_GRSAI, PROVIDER_PRESETS, RESULT_PATH, SUBMIT_PATH
 from ai_view_to_paint.utils import merge_plugin_settings, normalize_path_str
-from ai_view_to_paint.widgets import QLabelPreviewBox
+from ai_view_to_paint.widgets import QLabelPreviewBox, read_image_scaled
 
 class SettingsDialog(QtWidgets.QDialog):
     def __init__(self, settings_data=None, parent=None):
@@ -73,14 +73,6 @@ class SettingsDialog(QtWidgets.QDialog):
         self.form.setHorizontalSpacing(8)
         self.form.setVerticalSpacing(8)
         root.addLayout(self.form)
-
-        self.provider_combo = QtWidgets.QComboBox()
-        self.provider_combo.addItem("GRSAI", PROVIDER_GRSAI)
-        self.provider_combo.addItem("RunningHub", PROVIDER_RUNNINGHUB)
-        idx = self.provider_combo.findData(self.settings_data.get("provider", PROVIDER_GRSAI))
-        if idx >= 0:
-            self.provider_combo.setCurrentIndex(idx)
-        self.form.addRow("平台类型", self.provider_combo)
 
         self.api_base_edit = QtWidgets.QLineEdit(self.settings_data.get("api_base", ""))
         self.form.addRow("API Base", self.api_base_edit)
@@ -130,26 +122,6 @@ class SettingsDialog(QtWidgets.QDialog):
         self.form.addRow("提交路径", self.submit_path_edit)
         self.form.addRow("结果路径", self.result_path_edit)
 
-        self.runninghub_text_path_edit = QtWidgets.QLineEdit(
-            self.settings_data.get("runninghub_text_path", RUNNINGHUB_TEXT_PATH)
-        )
-        self.form.addRow("文生图路径", self.runninghub_text_path_edit)
-
-        self.runninghub_upload_path_edit = QtWidgets.QLineEdit(
-            self.settings_data.get("runninghub_upload_path", RUNNINGHUB_UPLOAD_PATH)
-        )
-        self.form.addRow("上传路径", self.runninghub_upload_path_edit)
-
-        self.runninghub_upload_mode_combo = QtWidgets.QComboBox()
-        self.runninghub_upload_mode_combo.addItem("Base64 Data URI", RUNNINGHUB_UPLOAD_DATA_URI)
-        self.runninghub_upload_mode_combo.addItem("先上传文件再传URL", RUNNINGHUB_UPLOAD_BINARY)
-        idx = self.runninghub_upload_mode_combo.findData(
-            self.settings_data.get("runninghub_upload_mode", RUNNINGHUB_UPLOAD_DATA_URI)
-        )
-        if idx >= 0:
-            self.runninghub_upload_mode_combo.setCurrentIndex(idx)
-        self.form.addRow("上传方式", self.runninghub_upload_mode_combo)
-
         btn_box = QtWidgets.QDialogButtonBox(
             QtWidgets.QDialogButtonBox.StandardButton.Ok |
             QtWidgets.QDialogButtonBox.StandardButton.Cancel
@@ -160,96 +132,26 @@ class SettingsDialog(QtWidgets.QDialog):
 
         root.addStretch(1)
 
-        self._last_provider_for_key_switch = None
-        self.provider_combo.currentIndexChanged.connect(self.on_provider_changed)
-        self.on_provider_changed()
+        # 只保留 GRSAI 一个平台，界面不再提供平台切换；
+        # 若历史配置是其它平台，这里统一拉回 GRSAI 预设
+        self.apply_grsai_preset()
 
-    def on_provider_changed(self):
-        old_provider = getattr(self, "_last_provider_for_key_switch", None)
-        new_provider = self.provider_combo.currentData()
+    def apply_grsai_preset(self):
+        preset = PROVIDER_PRESETS.get(PROVIDER_GRSAI, {})
 
-        provider_api_keys = dict(self.settings_data.get("provider_api_keys", {}) or {})
+        if not self.api_base_edit.text().strip():
+            self.api_base_edit.setText(preset.get("api_base", API_BASE))
 
-        if old_provider:
-            provider_api_keys[old_provider] = self.api_key_edit.text().strip()
+        self.submit_path_edit.setText(preset.get("submit_path", SUBMIT_PATH))
+        self.result_path_edit.setText(preset.get("result_path", RESULT_PATH))
 
-        self.settings_data["provider_api_keys"] = provider_api_keys
-        self._last_provider_for_key_switch = new_provider
+        idx = self.auth_mode_combo.findData(preset.get("auth_mode", "bearer"))
+        if idx >= 0:
+            self.auth_mode_combo.setCurrentIndex(idx)
 
-        provider = new_provider
-        preset = PROVIDER_PRESETS.get(provider, {})
-        is_runninghub = (provider == PROVIDER_RUNNINGHUB)
-
-        submit_label = self.form.labelForField(self.submit_path_edit)
-        result_label = self.form.labelForField(self.result_path_edit)
-        text_path_label = self.form.labelForField(self.runninghub_text_path_edit)
-        upload_label = self.form.labelForField(self.runninghub_upload_path_edit)
-        upload_mode_label = self.form.labelForField(self.runninghub_upload_mode_combo)
-
-        show_submit_result = is_runninghub
-        self.submit_path_edit.setVisible(show_submit_result)
-        self.result_path_edit.setVisible(show_submit_result)
-        self.runninghub_text_path_edit.setVisible(show_submit_result)
-
-        if submit_label is not None:
-            submit_label.setVisible(show_submit_result)
-        if result_label is not None:
-            result_label.setVisible(show_submit_result)
-        if text_path_label is not None:
-            text_path_label.setVisible(show_submit_result)
-
-        self.runninghub_upload_path_edit.setVisible(is_runninghub)
-        self.runninghub_upload_mode_combo.setVisible(is_runninghub)
-
-        if upload_label is not None:
-            upload_label.setVisible(is_runninghub)
-        if upload_mode_label is not None:
-            upload_mode_label.setVisible(is_runninghub)
-
-        provider_key = provider_api_keys.get(provider, "")
-        self.api_key_edit.setText(provider_key)
-
-        if provider == PROVIDER_GRSAI:
-            self.api_base_edit.setText(preset.get("api_base", ""))
-            self.submit_path_edit.setText(preset.get("submit_path", SUBMIT_PATH))
-            self.result_path_edit.setText(preset.get("result_path", RESULT_PATH))
-
-            idx = self.auth_mode_combo.findData(preset.get("auth_mode", "bearer"))
-            if idx >= 0:
-                self.auth_mode_combo.setCurrentIndex(idx)
-
-        elif provider == PROVIDER_RUNNINGHUB:
-            # 仅当输入框为空、或仍显示另一平台（GRSAI）的预设值时才覆盖，
-            # 保留用户自定义的路径；避免切换平台后残留 GRSAI 的路径
-            current_base = self.api_base_edit.text().strip()
-            if not current_base or current_base == API_BASE:
-                self.api_base_edit.setText(preset.get("api_base", RUNNINGHUB_API_BASE))
-
-            current_submit = self.submit_path_edit.text().strip()
-            if not current_submit or current_submit == SUBMIT_PATH:
-                self.submit_path_edit.setText(preset.get("submit_path", RUNNINGHUB_DEFAULT_SUBMIT_PATH))
-
-            current_result = self.result_path_edit.text().strip()
-            if not current_result or current_result == RESULT_PATH:
-                self.result_path_edit.setText(preset.get("result_path", RUNNINGHUB_RESULT_PATH))
-
-            current_text_path = self.runninghub_text_path_edit.text().strip()
-            if not current_text_path or current_text_path == RUNNINGHUB_TEXT_PATH:
-                self.runninghub_text_path_edit.setText(preset.get("text_submit_path", RUNNINGHUB_TEXT_PATH))
-
-            current_upload = self.runninghub_upload_path_edit.text().strip()
-            if not current_upload or current_upload == RUNNINGHUB_UPLOAD_PATH:
-                self.runninghub_upload_path_edit.setText(preset.get("upload_path", RUNNINGHUB_UPLOAD_PATH))
-
-            idx = self.auth_mode_combo.findData(preset.get("auth_mode", "bearer"))
-            if idx >= 0:
-                self.auth_mode_combo.setCurrentIndex(idx)
-
-            idx = self.runninghub_upload_mode_combo.findData(
-                self.settings_data.get("runninghub_upload_mode", preset.get("upload_mode", RUNNINGHUB_UPLOAD_DATA_URI))
-            )
-            if idx >= 0:
-                self.runninghub_upload_mode_combo.setCurrentIndex(idx)
+        provider_api_keys = self.settings_data.get("provider_api_keys", {}) or {}
+        saved_key = provider_api_keys.get(PROVIDER_GRSAI, "")
+        self.api_key_edit.setText(saved_key or self.settings_data.get("api_key", ""))
 
     def on_pick_output_dir(self):
         path = QtWidgets.QFileDialog.getExistingDirectory(
@@ -261,28 +163,20 @@ class SettingsDialog(QtWidgets.QDialog):
             self.output_dir_edit.setText(path)
 
     def get_settings(self):
-        provider = self.provider_combo.currentData()
-        preset = PROVIDER_PRESETS.get(provider, {})
+        preset = PROVIDER_PRESETS.get(PROVIDER_GRSAI, {})
 
+        api_key = self.api_key_edit.text().strip()
         provider_api_keys = dict(self.settings_data.get("provider_api_keys", {}) or {})
-        provider_api_keys[provider] = self.api_key_edit.text().strip()
+        provider_api_keys[PROVIDER_GRSAI] = api_key
 
         return merge_plugin_settings({
-            "provider": provider,
-            "api_base": self.api_base_edit.text().strip(),
-            "api_key": self.api_key_edit.text().strip(),
+            "provider": PROVIDER_GRSAI,
+            "api_base": self.api_base_edit.text().strip() or preset.get("api_base", API_BASE),
+            "api_key": api_key,
             "provider_api_keys": provider_api_keys,
             "auth_mode": self.auth_mode_combo.currentData(),
-            "submit_path": self.submit_path_edit.text().strip() if provider == PROVIDER_RUNNINGHUB else preset.get(
-                "submit_path", SUBMIT_PATH),
-            "result_path": self.result_path_edit.text().strip() if provider == PROVIDER_RUNNINGHUB else preset.get(
-                "result_path", RESULT_PATH),
-            "runninghub_text_path": self.runninghub_text_path_edit.text().strip() if provider == PROVIDER_RUNNINGHUB else preset.get(
-                "text_submit_path", RUNNINGHUB_TEXT_PATH),
-            "runninghub_upload_path": self.runninghub_upload_path_edit.text().strip() if provider == PROVIDER_RUNNINGHUB else preset.get(
-                "upload_path", RUNNINGHUB_UPLOAD_PATH),
-            "runninghub_upload_mode": self.runninghub_upload_mode_combo.currentData() if provider == PROVIDER_RUNNINGHUB else preset.get(
-                "upload_mode", RUNNINGHUB_UPLOAD_DATA_URI),
+            "submit_path": self.submit_path_edit.text().strip() or preset.get("submit_path", SUBMIT_PATH),
+            "result_path": self.result_path_edit.text().strip() or preset.get("result_path", RESULT_PATH),
             "default_model": self.model_edit.text().strip(),
             "output_dir": self.output_dir_edit.text().strip(),
             "max_concurrent_tasks": int(self.max_tasks_spin.value()),
@@ -434,13 +328,17 @@ class ReferenceImagesDialog(QtWidgets.QDialog):
         path = current.data(QtCore.Qt.ItemDataRole.UserRole)
         self.info_label.setText("路径: {}".format(path))
 
-        pixmap = QtGui.QPixmap(path)
-        if pixmap.isNull():
+        # 解码时就降到预览需要的尺寸，不把 4K 原图整张解进内存
+        image, orig = read_image_scaled(path, max_side=PREVIEW_MAX_SIDE)
+        if image.isNull():
             self.preview_label.clear_preview()
             self.info_label.setText("图片无法加载: {}".format(path))
             return
 
-        self.preview_label.set_pixmap(pixmap)
+        if orig is not None and orig.isValid():
+            self.info_label.setText("路径: {}\n分辨率: {} × {}".format(path, orig.width(), orig.height()))
+
+        self.preview_label.set_pixmap(QtGui.QPixmap.fromImage(image))
 
     def get_image_paths(self):
         return list(self.image_paths)
