@@ -28,10 +28,4 @@ API eky 在设置界面填写即可
 
 1.12版本更新 ：模型后面增加质量（quality）选项，按模型自动切换可选项（gpt-image-2.5 仅 auto；flare 支持 low/medium/high；sunburst 支持 low/medium/high/xhigh/max；nano-banana 系列不发送该参数）。
 
-1.13版本更新 ：修复 UV贴图生成 里四视角拼图（uvguide_views_*.png）会把主体裁掉的问题。原因是旧逻辑把主体的暗部当成背景、且只保留最大的连通块。现在默认「只裁空白，主体完整保留」：只有和背景色几乎完全一致的外圈留白才会被裁掉，主体碰到画面边缘时整帧保留；四张视角的排列顺序也固定为正/后/左/右。设置界面可切换：只裁空白（推荐）／保留整帧／紧贴主体（旧行为）。
-
-1.14版本更新 ：新增 gpt-image-2.6 / gpt-image-2.6-flare / gpt-image-2.6-sunburst 模型，按官方文档整理能力：gpt-image-2.6 支持比例或 1K 像素值；2.6-flare、2.6-sunburst 支持 1K/2K/4K 像素值。质量（quality）可选值随模型自动切换（2.6 仅 auto；2.6-flare、2.6-sunburst 支持 auto/low/medium/high）。
-
-1.15版本更新 ：gpt-image-2.5 系列下线，模型列表只保留 gpt-image-2.6 / 2.6-flare / 2.6-sunburst。老设置和已保存的记录里的 2.5 型号（含更早的 gpt-image-2、gpt-image-2-vip）会自动迁移到对应的 2.6 型号，不用手动改。注意 2.6-sunburst 官方只支持 auto/low/medium/high，原先给 2.5-sunburst 用的 xhigh / max 会被自动回落到 medium。
-
-1.16版本更新 ：新增「AI提示词」按钮，按当前模式和参考图用文本模型重写提示词，流式写入输入框。模型名可在设置里填写。
+1.16版本更新 ：新增「AI提示词」按钮，用文本模型重写提示词。
