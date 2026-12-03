@@ -26,6 +26,6 @@ API eky 在设置界面填写即可
 
 1.11版本更新 ：单文件重构为多文件，旧数据不兼容，多视图改为单张逐个生成提升分辨率。
 
-1.12版本更新 ：模型后面增加质量（quality）选项，按模型自动切换可选项（gpt-image-2.5 仅 auto；flare 支持 low/medium/high；sunburst 支持 low/medium/high/xhigh/max；nano-banana 系列不发送该参数）。
+1.12版本更新 ：模型后面增加质量（quality）选项，按模型自动切换可选项。
 
 1.16版本更新 ：新增「AI提示词」按钮，用文本模型重写提示词。
