@@ -47,7 +47,13 @@ except Exception:
     sp_export = None
 
 from PySide6 import QtWidgets, QtCore, QtGui
-from ai_view_to_paint.config import ALLOWED_MODELS, DEFAULT_IMAGE_SIZE, DEFAULT_MAX_CONCURRENT_TASKS, DEFAULT_MODEL, DEFAULT_OUTPUT_DIR, DEFAULT_POLL_INTERVAL, DEFAULT_POLL_TIMEOUT, DEFAULT_SETTINGS, MAX_CONCURRENT_TASKS_LIMIT, PROVIDER_GRSAI, PROVIDER_PRESETS, RESULT_PATH, SUBMIT_PATH
+from ai_view_to_paint.config import (
+    ALLOWED_MODELS, ALLOWED_QUALITIES, DEFAULT_IMAGE_SIZE, DEFAULT_MAX_CONCURRENT_TASKS, DEFAULT_MODEL, DEFAULT_OUTPUT_DIR, DEFAULT_POLL_INTERVAL, DEFAULT_POLL_TIMEOUT, DEFAULT_QUALITY, DEFAULT_SETTINGS, MAX_CONCURRENT_TASKS_LIMIT, migrate_model_name,
+    PROVIDER_GRSAI, PROVIDER_PRESETS, RESULT_PATH, SUBMIT_PATH,
+    PROXY_MODE_CUSTOM, PROXY_MODES, PROXY_MODE_SYSTEM,
+    MULTIVIEW_ATLAS_CROP_MODE, MULTIVIEW_ATLAS_CROP_MODES,
+    DEFAULT_PROMPT_AI_ENABLED, DEFAULT_PROMPT_AI_TIMEOUT, DEFAULT_PROMPT_MODEL, PROMPT_CHAT_PATH,
+)
 
 def parse_sse_data_json_lines(text):
     events = []
@@ -173,6 +179,23 @@ def normalize_api_path(path, default=""):
     return text
 
 
+def _as_bool(value, default=False):
+    """配置里的开关值归一。JSON 里存的是真布尔，但历史/手改配置可能是字符串。"""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return bool(default)
+    if isinstance(value, (int, float)):
+        return bool(value)
+
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on", "y"):
+        return True
+    if text in ("0", "false", "no", "off", "n", ""):
+        return False
+    return bool(default)
+
+
 def get_image_size_safe(image_path):
     try:
         if image_path and os.path.exists(image_path):
@@ -243,7 +266,8 @@ def merge_plugin_settings(data=None):
         )
         settings["use_data_url_prefix"] = bool(settings.get("use_data_url_prefix", False))
 
-    default_model = str(settings.get("default_model", DEFAULT_MODEL) or DEFAULT_MODEL).strip()
+    default_model = migrate_model_name(settings.get("default_model", DEFAULT_MODEL) or DEFAULT_MODEL)
+    default_model = str(default_model).strip()
     if default_model not in ALLOWED_MODELS:
         default_model = DEFAULT_MODEL
     settings["default_model"] = default_model
@@ -252,9 +276,54 @@ def merge_plugin_settings(data=None):
         settings.get("default_image_size", DEFAULT_IMAGE_SIZE) or DEFAULT_IMAGE_SIZE
     ).strip()
 
+    default_quality = str(
+        settings.get("default_quality", DEFAULT_QUALITY) or DEFAULT_QUALITY
+    ).strip().lower()
+    if default_quality not in ALLOWED_QUALITIES:
+        default_quality = DEFAULT_QUALITY
+    settings["default_quality"] = default_quality
+
     settings["output_dir"] = str(
         settings.get("output_dir", DEFAULT_OUTPUT_DIR) or DEFAULT_OUTPUT_DIR
     ).strip()
+
+    settings["proxy_url"] = str(settings.get("proxy_url", "") or "").strip()
+
+    # 四视角拼图裁切方式：safe(只裁空白) / off(整帧不裁) / subject(紧贴主体)
+    atlas_crop_mode = str(
+        settings.get("atlas_crop_mode", MULTIVIEW_ATLAS_CROP_MODE) or MULTIVIEW_ATLAS_CROP_MODE
+    ).strip().lower()
+    if atlas_crop_mode not in MULTIVIEW_ATLAS_CROP_MODES:
+        atlas_crop_mode = MULTIVIEW_ATLAS_CROP_MODE
+    settings["atlas_crop_mode"] = atlas_crop_mode
+
+    proxy_mode = str(settings.get("proxy_mode", PROXY_MODE_SYSTEM) or PROXY_MODE_SYSTEM).strip().lower()
+    if proxy_mode not in PROXY_MODES:
+        proxy_mode = PROXY_MODE_SYSTEM
+    # 自定义模式却没填地址 -> 退回跟随系统
+    if proxy_mode == PROXY_MODE_CUSTOM and not settings["proxy_url"]:
+        proxy_mode = PROXY_MODE_SYSTEM
+    settings["proxy_mode"] = proxy_mode
+
+    # ---- 提示词 AI ----
+    settings["prompt_ai_enabled"] = _as_bool(
+        settings.get("prompt_ai_enabled", DEFAULT_PROMPT_AI_ENABLED),
+        DEFAULT_PROMPT_AI_ENABLED
+    )
+
+    prompt_model = str(settings.get("prompt_model", DEFAULT_PROMPT_MODEL) or "").strip()
+    settings["prompt_model"] = prompt_model or DEFAULT_PROMPT_MODEL
+
+    settings["prompt_chat_path"] = normalize_api_path(
+        settings.get("prompt_chat_path"),
+        PROMPT_CHAT_PATH
+    ) or PROMPT_CHAT_PATH
+
+    try:
+        prompt_timeout = int(float(settings.get("prompt_ai_timeout", DEFAULT_PROMPT_AI_TIMEOUT)))
+    except Exception:
+        prompt_timeout = DEFAULT_PROMPT_AI_TIMEOUT
+    settings["prompt_ai_timeout"] = min(max(10, prompt_timeout), 300)
 
     try:
         settings["poll_interval"] = max(0.2, float(settings.get("poll_interval", DEFAULT_POLL_INTERVAL)))
@@ -364,6 +433,65 @@ def strip_empty_prompt_tail(text, field_label="材质指定"):
         break
 
     return "\n".join(lines).strip()
+
+
+# ---------------------------------------------------------------------------
+# 提示词拆装
+#   模板末尾的「材质指定：」之后是用户自己填的内容。
+#   AI 重写提示词时只重写正文，这段用户数据必须原样保留，所以需要拆开再拼回。
+# ---------------------------------------------------------------------------
+PROMPT_MATERIAL_MARKER = "材质指定"
+
+
+def _is_material_marker_line(line, marker=PROMPT_MATERIAL_MARKER):
+    text = str(line or "").strip()
+    if text in (marker, marker + "：", marker + ":"):
+        return True
+    return text.startswith(marker + "：") or text.startswith(marker + ":")
+
+
+def split_prompt_material_tail(text, marker=PROMPT_MATERIAL_MARKER):
+    """把提示词拆成 (正文, 材质说明)。
+
+    材质说明 = 最后一个「材质指定：」之后用户填的内容；没有这一行时返回 ("", "")。
+    「材质指定：xxx」写在同一行也能识别。
+    """
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = raw.split("\n")
+
+    last_index = -1
+    for i, line in enumerate(lines):
+        if _is_material_marker_line(line, marker):
+            last_index = i
+
+    if last_index < 0:
+        return raw.strip(), ""
+
+    body = "\n".join(lines[:last_index]).strip()
+
+    tail_line = lines[last_index].strip()
+    if tail_line == marker or tail_line in (marker + "：", marker + ":"):
+        note = "\n".join(lines[last_index + 1:]).strip()
+    else:
+        # 「材质指定：xxx」同一行的写法，行内剩余内容也算用户填的
+        head = "\n".join(lines[:last_index]).strip()
+        inline = tail_line[len(marker):].lstrip("：:").strip()
+        rest = "\n".join(lines[last_index + 1:]).strip()
+        body = head
+        note = "\n".join([p for p in (inline, rest) if p]).strip()
+
+    return body, note
+
+
+def compose_prompt_with_material(body, material_note="", marker=PROMPT_MATERIAL_MARKER):
+    """把正文和用户填的材质说明拼回完整提示词（和模板格式保持一致）。"""
+    body = str(body or "").strip()
+    note = str(material_note or "").strip()
+
+    if not body:
+        return "{}：{}".format(marker, note) if note else "{}：".format(marker)
+
+    return "{}\n\n{}：{}".format(body, marker, note)
 
 
 def now_str_readable():

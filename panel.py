@@ -52,24 +52,48 @@ from ai_view_to_paint import config
 from ai_view_to_paint import projection as sp_projection
 from ai_view_to_paint.clients import build_image_client
 from ai_view_to_paint.config import (
-    ALLOWED_MODELS, DEFAULT_ATLAS_BG, DEFAULT_IMAGE_SIZE, DEFAULT_MAX_CONCURRENT_TASKS,
+    ALLOWED_MODELS, ALLOWED_QUALITIES, DEFAULT_ATLAS_BG, DEFAULT_IMAGE_SIZE, DEFAULT_MAX_CONCURRENT_TASKS,
     DEFAULT_MODEL, DEFAULT_MULTI_PROMPT, DEFAULT_SUBMIT_MIN_INTERVAL, DEFAULT_MULTI_REF_PROMPT,
     DEFAULT_MULTI_TILE_SIZE, DEFAULT_NORMAL_PROMPT, DEFAULT_OUTPUT_DIR, DEFAULT_PROMPT_ONLY_PROMPT,
-    DEFAULT_PROMPT_ONLY_REF_PROMPT, DEFAULT_SINGLE_PROMPT, DEFAULT_SINGLE_REF_PROMPT,
+    DEFAULT_PROMPT_ONLY_REF_PROMPT, DEFAULT_QUALITY, DEFAULT_SINGLE_PROMPT, DEFAULT_SINGLE_REF_PROMPT,
     DEFAULT_UV_GUIDE_PROMPT, DEFAULT_UV_GUIDE_REF_PROMPT, DEFAULT_UV_GUIDE_TILE_SIZE,
     ENABLE_HTTP_DEBUG_BODY, IMAGE_LOAD_MAX_THREADS, LOG_DEBUG, LOG_ERROR, LOG_INFO, LOG_WARN, MODE_MULTI, MODE_PROMPT_ONLY,
     MODE_SINGLE, MODE_UV_GUIDE, MULTIVIEW_ROT_PRESETS, MULTIVIEW_SET_4, MAX_CONCURRENT_TASKS_LIMIT,
-    MAX_GENERATE_ATTEMPTS, MULTIVIEW_SET_6, PANEL_OBJECT_NAME, PLUGIN_TITLE, PROJECTOR_DEPTH_SCALE,
+    MAX_GENERATE_ATTEMPTS, migrate_model_name, PANEL_OBJECT_NAME, PLUGIN_TITLE, PROJECTOR_DEPTH_SCALE,
+    normalize_quality_for_model, quality_options_for_model,
+    is_gpt_image_1k_model, is_gpt_image_hires_model,
     PREVIEW_CACHE_MAX, PREVIEW_MAX_SIDE, PREVIEW_SIDE_STEP, PROJECTOR_GLOBAL_SCALE_MULTIPLIER, PROJECTOR_ROTATION_EULER_OFFSET,
+    PROMPT_AI_MAX_IMAGES,
     PROJECTOR_VIEW_FIT_SCALE, PROJECTOR_APPLY_CENTER_OFFSET, MULTIVIEW_SLOT_UV_ROT, PANEL_DEFAULT_H, PANEL_DEFAULT_W,
-    PANEL_MIN_H, PANEL_MIN_W, THUMB_CELL_PAD, THUMB_GRID_H, THUMB_GRID_W, THUMB_SIZE,
+    PANEL_MIN_H, PANEL_MIN_W, PROXY_MODE_SYSTEM, THUMB_CELL_PAD, THUMB_GRID_H, THUMB_GRID_W, THUMB_SIZE,
     THUMB_ICON_CACHE_MAX, THUMB_LOAD_BATCH, THUMB_REFIT_MIN_DELTA, THUMB_RESOLUTION_CACHE_MAX,
     UV_EXPORT_PRESET_NAME,
 )
 from ai_view_to_paint.dialogs import ReferenceImagesDialog, SettingsDialog
+from ai_view_to_paint.http_utils import set_http_proxy
 from ai_view_to_paint.image_utils import build_multiview_atlas, load_pixmap_safe, normalize_square_contain_with_manifest, sanitize_png_bytes, split_single_result_by_manifest
 from ai_view_to_paint.log_utils import _emit_log, log_debug, set_log_level, set_ui_log_sink
-from ai_view_to_paint.utils import ensure_dir, get_image_size_safe, load_plugin_settings, merge_plugin_settings, normalize_path_str, now_str_readable, read_json, safe_remove, save_plugin_settings, strip_empty_prompt_tail, ui_join_paths, ui_path_text, unique_stamp, write_binary, write_json
+from ai_view_to_paint.prompt_ai import PromptAiSignals, start_prompt_ai
+from ai_view_to_paint.utils import (
+    PROMPT_MATERIAL_MARKER,
+    compose_prompt_with_material,
+    ensure_dir,
+    get_image_size_safe,
+    load_plugin_settings,
+    merge_plugin_settings,
+    normalize_path_str,
+    now_str_readable,
+    read_json,
+    safe_remove,
+    save_plugin_settings,
+    split_prompt_material_tail,
+    strip_empty_prompt_tail,
+    ui_join_paths,
+    ui_path_text,
+    unique_stamp,
+    write_binary,
+    write_json,
+)
 from ai_view_to_paint.widgets import (
     ImageLoadSignals,
     ImageLoadTask,
@@ -153,6 +177,25 @@ class AIGenPanel(QtWidgets.QWidget):
         # 正在解码中的预览图（pkey -> job_id），避免同一张重复提交
         self._preview_pending = {}
 
+        # ------------------------------------------------------------------
+        # 提示词 AI：点「AI提示词」按钮才请求，结果流式写进 Prompt 框
+        #   token 每次递增，回来时对不上就说明是过期请求，直接丢掉
+        # ------------------------------------------------------------------
+        self._prompt_ai_token = 0
+        self._prompt_ai_last_body = ""
+        self._prompt_ai_busy = False
+
+        # 流式状态：正在往框里写的那份文本、写入前的原文、要追加的材质尾
+        self._prompt_ai_stream_text = ""
+        self._prompt_ai_backup_text = ""
+        self._prompt_ai_stream_tail = ""
+        self._prompt_ai_user_edited = False
+        self._prompt_ai_cancel = threading.Event()
+
+        self._prompt_ai_signals = PromptAiSignals(self)
+        self._prompt_ai_signals.delta.connect(self._on_prompt_ai_delta)
+        self._prompt_ai_signals.finished.connect(self._on_prompt_ai_finished)
+
         self._build_ui()
         set_ui_log_sink(self.append_ui_log_line)
         self._sync_log_runtime_settings()
@@ -176,12 +219,13 @@ class AIGenPanel(QtWidgets.QWidget):
         output_dir = self.settings_data.get("output_dir", DEFAULT_OUTPUT_DIR)
         self.output_dir_edit.setText(output_dir)
 
-        model = self.settings_data.get("default_model", DEFAULT_MODEL)
+        model = migrate_model_name(self.settings_data.get("default_model", DEFAULT_MODEL))
         if model not in ALLOWED_MODELS:
             model = DEFAULT_MODEL
         self.model_combo.setCurrentText(model)
 
         self.update_size_combo_state()
+        self.update_quality_combo_state()
 
     def update_size_combo_state(self):
         model = self.model_combo.currentText().strip().lower()
@@ -199,11 +243,13 @@ class AIGenPanel(QtWidgets.QWidget):
             if current_size not in ("1K", "2K", "4K"):
                 current_size = DEFAULT_IMAGE_SIZE
 
-            if model == "gpt-image-2":
+            if is_gpt_image_1k_model(model):
+                # 只支持 1K，尺寸下拉锁定
                 self.size_combo.setEnabled(False)
                 self.size_combo.setCurrentText("1K")
 
-            elif model == "gpt-image-2-vip":
+            elif is_gpt_image_hires_model(model):
+                # 支持 1K / 2K / 4K 像素值
                 self.size_combo.setEnabled(True)
                 self.size_combo.setCurrentText(current_size if current_size in ("1K", "2K", "4K") else "2K")
 
@@ -213,6 +259,47 @@ class AIGenPanel(QtWidgets.QWidget):
 
         finally:
             self.size_combo.blockSignals(False)
+
+    def update_quality_combo_state(self):
+        """按当前模型刷新质量可选项：不支持的模型置灰，不支持的值自动回落。"""
+        model = self.model_combo.currentText().strip().lower()
+        options = quality_options_for_model(model)
+
+        self.quality_combo.blockSignals(True)
+        try:
+            self.quality_combo.clear()
+
+            if not options:
+                self.quality_combo.addItem(DEFAULT_QUALITY)
+                self.quality_combo.setCurrentText(DEFAULT_QUALITY)
+                self.quality_combo.setEnabled(False)
+                self.quality_combo.setToolTip("当前模型不支持质量选项（quality）")
+                return
+
+            for q in options:
+                self.quality_combo.addItem(q)
+
+            # 只有一档可选时没必要让人点
+            self.quality_combo.setEnabled(len(options) > 1)
+
+            current = str(
+                self.settings_data.get("default_quality", DEFAULT_QUALITY) or DEFAULT_QUALITY
+            ).strip().lower()
+
+            if current not in options:
+                current = normalize_quality_for_model(model, current) or options[0]
+
+            self.quality_combo.setCurrentText(current)
+            self.quality_combo.setToolTip(
+                "图片质量（quality）：{} 支持 {}".format(model, " / ".join(options))
+            )
+        finally:
+            self.quality_combo.blockSignals(False)
+
+    def current_quality(self, model=None):
+        """当前生效的质量值；模型不支持时返回 None（提交时不下发该字段）。"""
+        model = model if model is not None else self.model_combo.currentText()
+        return normalize_quality_for_model(model, self.quality_combo.currentText())
 
     def persist_output_dir_setting(self):
         self.settings_data = merge_plugin_settings(dict(self.settings_data, **{
@@ -230,6 +317,8 @@ class AIGenPanel(QtWidgets.QWidget):
         current_settings["default_model"] = self.model_combo.currentText().strip() or current_settings.get(
             "default_model", DEFAULT_MODEL
         )
+        current_settings["default_image_size"] = self.size_combo.currentText().strip().upper()
+        current_settings["default_quality"] = self.quality_combo.currentText().strip().lower()
 
         dlg = SettingsDialog(current_settings, self)
         if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
@@ -269,13 +358,16 @@ class AIGenPanel(QtWidgets.QWidget):
 
         self.model_combo = QtWidgets.QComboBox()
         self.model_combo.addItems([
-            "nano-banana-2",
+            "nano-banana-2.1",
             "nano-banana-pro",
-            "gpt-image-2",
-            "gpt-image-2-vip",
+            "gpt-image-2.6",
+            "gpt-image-2.6-flare",
+            "gpt-image-2.6-sunburst",
         ])
 
         self.model_combo.setCurrentText(DEFAULT_MODEL)
+        # 允许模型名下拉框压缩到比内容宽度更小，把空间留给后面的分辨率 / 质量框
+        self.model_combo.setMinimumWidth(110)
         self.model_combo.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Expanding,
             QtWidgets.QSizePolicy.Policy.Fixed
@@ -284,7 +376,14 @@ class AIGenPanel(QtWidgets.QWidget):
         self.size_combo = QtWidgets.QComboBox()
         self.size_combo.addItems(["1K", "2K", "4K"])
         self.size_combo.setCurrentText(DEFAULT_IMAGE_SIZE)
-        self.size_combo.setFixedWidth(72)
+        self.size_combo.setFixedWidth(58)
+
+        # 质量（quality）：仅 gpt-image 系列支持，按模型动态切换可选项
+        self.quality_combo = QtWidgets.QComboBox()
+        self.quality_combo.addItems(ALLOWED_QUALITIES)
+        self.quality_combo.setCurrentText(DEFAULT_QUALITY)
+        self.quality_combo.setFixedWidth(76)
+        self.quality_combo.setToolTip("图片质量（quality），仅 gpt-image 系列支持")
 
         msa_widget = QtWidgets.QWidget()
         msa_widget.setSizePolicy(
@@ -293,9 +392,10 @@ class AIGenPanel(QtWidgets.QWidget):
         )
         msa_layout = QtWidgets.QHBoxLayout(msa_widget)
         msa_layout.setContentsMargins(0, 0, 0, 0)
-        msa_layout.setSpacing(4)
+        msa_layout.setSpacing(3)
         msa_layout.addWidget(self.model_combo, 1)
         msa_layout.addWidget(self.size_combo, 0)
+        msa_layout.addWidget(self.quality_combo, 0)
         form.addRow("Model", msa_widget)
 
         self.output_dir_edit = QtWidgets.QLineEdit()
@@ -328,24 +428,54 @@ class AIGenPanel(QtWidgets.QWidget):
             QtWidgets.QSizePolicy.Policy.Expanding,
             QtWidgets.QSizePolicy.Policy.Fixed
         )
+        self.prompt_edit.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+        self.prompt_edit.setToolTip(
+            "点「AI提示词」按钮可用文字模型重写提示词正文。\n"
+            "右键可重写、应用上次结果、或恢复默认模板。"
+        )
         form.addRow("Prompt", self.prompt_edit)
 
         self.mode_combo = QtWidgets.QComboBox()
         self.mode_combo.addItems([MODE_SINGLE, MODE_MULTI, MODE_UV_GUIDE, MODE_PROMPT_ONLY])
+        # 这一行还要放「AI提示词」和「参考图」两个按钮，模式名最长 5 个字，给 88 就够
+        self.mode_combo.setMinimumWidth(88)
         self.mode_combo.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Expanding,
             QtWidgets.QSizePolicy.Policy.Fixed
         )
 
-        self.multi_set_label = QtWidgets.QLabel("视角")
-
-        self.multi_set_combo = QtWidgets.QComboBox()
-        self.multi_set_combo.addItems(["4视角", "6视角"])
-        self.multi_set_combo.setCurrentText("4视角")
-        self.multi_set_combo.setFixedWidth(76)
-
         self.ref_images_btn = QtWidgets.QPushButton("参考图(0)")
-        self.ref_images_btn.setMinimumWidth(96)
+        # 贴着文字走，别留一大截空白（Painter 全局样式会给按钮加内边距，这里按文字重新压紧）
+        self.ref_images_btn.setMinimumWidth(0)
+        self.ref_images_btn.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Preferred,
+            QtWidgets.QSizePolicy.Policy.Fixed
+        )
+        self.ref_images_btn.setStyleSheet("""
+            QPushButton {
+                min-width: 0px;
+                padding: 3px 6px;
+            }
+        """)
+
+        # 手动触发：用文本模型重写提示词（不再自动请求，点一下才花 token）
+        self.prompt_ai_btn = QtWidgets.QPushButton("AI提示词")
+        self.prompt_ai_btn.setMinimumWidth(0)
+        self.prompt_ai_btn.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Preferred,
+            QtWidgets.QSizePolicy.Policy.Fixed
+        )
+        self.prompt_ai_btn.setStyleSheet("""
+            QPushButton {
+                min-width: 0px;
+                padding: 3px 6px;
+            }
+        """)
+        self.prompt_ai_btn.setToolTip(
+            "用文本模型按当前模式和参考图重写提示词正文。\n"
+            "末尾「材质指定：」里自己填的内容会保留。\n"
+            "模型可在设置里更换（默认 gpt-6.2-sol）。"
+        )
 
         self.mode_row_widget = QtWidgets.QWidget()
         self.mode_row_widget.setSizePolicy(
@@ -356,8 +486,7 @@ class AIGenPanel(QtWidgets.QWidget):
         mode_row_layout.setContentsMargins(0, 0, 0, 0)
         mode_row_layout.setSpacing(4)
         mode_row_layout.addWidget(self.mode_combo, 1)
-        mode_row_layout.addWidget(self.multi_set_label, 0)
-        mode_row_layout.addWidget(self.multi_set_combo, 0)
+        mode_row_layout.addWidget(self.prompt_ai_btn, 0)
         mode_row_layout.addWidget(self.ref_images_btn, 0)
         form.addRow("Mode", self.mode_row_widget)
 
@@ -470,6 +599,7 @@ class AIGenPanel(QtWidgets.QWidget):
         self.output_dir_edit.editingFinished.connect(self.on_output_dir_changed)
         self.size_combo.currentTextChanged.connect(self.on_image_size_changed)
         self.model_combo.currentTextChanged.connect(self.on_model_changed)
+        self.quality_combo.currentTextChanged.connect(self.on_quality_changed)
 
         self.capture_list.itemDoubleClicked.connect(self.on_capture_item_double_clicked)
         self.result_list.itemDoubleClicked.connect(self.on_result_item_double_clicked)
@@ -482,8 +612,10 @@ class AIGenPanel(QtWidgets.QWidget):
 
         self.mode_combo.currentTextChanged.connect(self.on_mode_changed)
         self.preview_tabs.currentChanged.connect(self.on_preview_tab_changed)
+        self.prompt_edit.customContextMenuRequested.connect(self.on_prompt_context_menu)
 
         self.ref_images_btn.clicked.connect(self.on_reference_images_clicked)
+        self.prompt_ai_btn.clicked.connect(self.rewrite_prompt_with_ai)
 
         self.on_mode_changed(self.mode_combo.currentText())
 
@@ -557,39 +689,427 @@ class AIGenPanel(QtWidgets.QWidget):
             DEFAULT_PROMPT_ONLY_REF_PROMPT,
         }
 
+    def prompt_template_for(self, mode, ref_count):
+        """当前模式 + 参考图数量对应的默认模板。"""
+        if mode == MODE_PROMPT_ONLY:
+            return DEFAULT_PROMPT_ONLY_REF_PROMPT if ref_count > 0 else DEFAULT_PROMPT_ONLY_PROMPT
+
+        if mode == MODE_UV_GUIDE:
+            return DEFAULT_UV_GUIDE_REF_PROMPT if ref_count > 0 else DEFAULT_UV_GUIDE_PROMPT
+
+        if mode == MODE_MULTI:
+            return DEFAULT_MULTI_REF_PROMPT if ref_count > 0 else DEFAULT_MULTI_PROMPT
+
+        return DEFAULT_SINGLE_REF_PROMPT if ref_count > 0 else DEFAULT_SINGLE_PROMPT
+
+    def prompt_mode_status_text(self, mode, ref_count):
+        if mode == MODE_PROMPT_ONLY:
+            return "提示词生成模式（参考图{}张）".format(ref_count)
+        if mode == MODE_UV_GUIDE:
+            return "UV贴图模式（参考图{}张）".format(ref_count)
+        if mode == MODE_MULTI:
+            return "多视角模式（参考图{}张）".format(ref_count)
+        return "单视角模式（参考图{}张）".format(ref_count)
+
+    def template_body_for(self, template):
+        """模板里「材质指定：」之前的部分（提示词生成模式没有这一段，原样返回）。"""
+        body, _ = split_prompt_material_tail(template)
+        return body
+
+    def build_default_prompt_text(self, template, material_note=""):
+        """模板正文 + 用户已填的材质说明，拼成一份可提交的提示词。"""
+        if PROMPT_MATERIAL_MARKER not in str(template or ""):
+            return str(template or "").strip()
+
+        body, _ = split_prompt_material_tail(template)
+        return compose_prompt_with_material(body, material_note)
+
+    def prompt_ai_available(self):
+        """返回 (可用, 不可用原因)。"""
+        if not bool(self.settings_data.get("prompt_ai_enabled", True)):
+            return False, "设置里已关闭 AI 提示词"
+
+        if not str(self.settings_data.get("api_key", "") or "").strip():
+            return False, "未填写 API Key"
+
+        return True, ""
+
+    def current_prompt_material_note(self):
+        _, note = split_prompt_material_tail(self.prompt_edit.toPlainText())
+        return note
+
+    def known_template_bodies(self):
+        """所有内置模板的正文（不含「材质指定：」那一段）。"""
+        bodies = set()
+
+        for template in self.default_prompt_candidates():
+            body, _ = split_prompt_material_tail(template)
+            if body.strip():
+                bodies.add(body.strip())
+
+        return bodies
+
+    def is_default_template_prompt(self, text):
+        """Prompt 里是否还是内置模板（可以随模式 / 参考图自动替换）。
+
+        用户只在「材质指定：」后面加了自己的材质说明时，正文仍是模板原文，
+        这种情况也算模板 —— 换参考图该刷新模板，材质说明照样保留。
+        注意：AI 写出来的提示词不算模板，不会被自动替换掉。
+        """
+        content = str(text or "").strip()
+        if not content:
+            return True
+
+        if content in self.default_prompt_candidates():
+            return True
+
+        body, _ = split_prompt_material_tail(content)
+        body = body.strip()
+        return bool(body) and body in self.known_template_bodies()
+
     def refresh_prompt_by_mode_and_refs(self, force=False):
         # force=True 表示切换了模式，一律替换为该模式的模板，避免提示词与模式对不上；
-        # force=False 只是参考图数量变化，模式没变，用户手动改过的内容要保留
+        # force=False 只是参考图数量变化，用户手动改过 / AI 写过的内容要保留
+        # 这里只填模板 —— 要 AI 版提示词得点「AI提示词」按钮，不会自动发请求
+        mode = self.mode_combo.currentText()
+        ref_count = len(self.get_valid_reference_image_paths())
+        status = self.prompt_mode_status_text(mode, ref_count)
+
+        template = self.prompt_template_for(mode, ref_count)
+
+        current_text = self.prompt_edit.toPlainText()
+        # 用户自己填的材质说明要跟着走：换模式、改参考图都不应该把它冲掉
+        material_note = self.current_prompt_material_note()
+
+        if not force and not self.is_default_template_prompt(current_text):
+            self._prompt_ai_token += 1
+            self.status_label.setText(status + "（保留当前提示词）")
+            return
+
+        fallback_text = self.build_default_prompt_text(template, material_note)
+        self.prompt_edit.setPlainText(fallback_text)
+        self._prompt_ai_stream_text = fallback_text
+        self.status_label.setText(status)
+
+        # 提示词被换掉了，正在路上的 AI 结果就作废
+        self._prompt_ai_token += 1
+        self.abort_prompt_ai()
+        self._prompt_ai_user_edited = False
+        self.set_prompt_ai_busy(False)
+
+    def set_prompt_ai_busy(self, busy):
+        """生成中按钮变「停止」，点一下可以中断；平时是「AI提示词」。"""
+        self._prompt_ai_busy = bool(busy)
+
+        try:
+            self.prompt_ai_btn.setText("停止" if busy else "AI提示词")
+            self.prompt_ai_btn.setEnabled(True)
+            self.prompt_ai_btn.setToolTip(
+                "点击停止当前生成"
+                if busy else
+                "用文本模型按当前模式和参考图重写提示词正文。\n"
+                "末尾「材质指定：」里自己填的内容会保留。\n"
+                "模型可在设置里更换（默认 gpt-6.2-sol）。"
+            )
+        except Exception:
+            pass
+
+    def abort_prompt_ai(self):
+        """让后台线程尽快停下（不动 UI 文案）。"""
+        try:
+            self._prompt_ai_cancel.set()
+        except Exception:
+            pass
+
+    def build_prompt_stream_tail(self, mode, ref_count):
+        """流式过程中固定追加在正文后面的「材质指定：」部分。"""
+        template = self.prompt_template_for(mode, ref_count)
+        if PROMPT_MATERIAL_MARKER not in str(template or ""):
+            return ""
+
+        note = self.current_prompt_material_note()
+        return "\n\n{}：{}".format(PROMPT_MATERIAL_MARKER, note)
+
+    def collect_prompt_ai_images(self):
+        """收集给文本模型看的图：当前选中的截图排在前面，参考图跟在后面。
+
+        单视角 = 模型视角截图；多视角 = 截图 + 另一视角；UV = UV 布局图 + 四视角拼图；
+        提示词生成模式没有截图，只有参考图。总数受 PROMPT_AI_MAX_IMAGES 限制。
+        """
+        items = []
+        seen = set()
+
+        def push(path, label):
+            text = str(path or "").strip()
+            if not text or not os.path.exists(text):
+                return
+            if len(items) >= PROMPT_AI_MAX_IMAGES:
+                return
+            norm = normalize_path_str(text)
+            if norm in seen:
+                return
+            seen.add(norm)
+            items.append({"path": text, "label": label})
+
+        mode = self.mode_combo.currentText()
+
+        if mode != MODE_PROMPT_ONLY:
+            try:
+                record = self.get_selected_capture_record()
+            except Exception:
+                record = None
+
+            if isinstance(record, dict):
+                if mode == MODE_UV_GUIDE:
+                    push(record.get("uv_layout_path") or record.get("capture_path"), "UV 布局图，决定最终输出的区域与布局")
+                    push(record.get("multiview_atlas_path"), "模型四视角拼图，用来看各部位的材质与颜色")
+                else:
+                    push(record.get("capture_path"), "模型视角截图，需要被重绘的主体")
+                    views = record.get("multiview_views") or []
+                    if isinstance(views, list):
+                        for view in views[1:2]:
+                            if isinstance(view, dict):
+                                push(view.get("capture_path"), "同一模型的另一个视角截图")
+
+        for i, path in enumerate(self.get_valid_reference_image_paths()):
+            push(path, "参考图{}，材质与风格参考".format(i + 1))
+
+        return items
+
+    def prompt_text_matches(self, text):
+        """和「上一次自己写进去的内容」比对，判断用户有没有手改。"""
+        return str(text or "").strip() == str(self._prompt_ai_stream_text or "").strip()
+
+    def start_prompt_ai_rewrite(self, mode, ref_count, material_note="", baseline_prompt="", image_items=None):
+        self._prompt_ai_token += 1
+        token = self._prompt_ai_token
+
+        # 每次请求一个新的取消标记
+        self._prompt_ai_cancel = threading.Event()
+
+        view_count = 4
+        if mode == MODE_MULTI:
+            try:
+                view_count = len(self.current_multiview_defs())
+            except Exception:
+                view_count = 4
+
+        start_prompt_ai(
+            signals=self._prompt_ai_signals,
+            token=token,
+            settings=dict(self.settings_data),
+            mode=mode,
+            ref_count=ref_count,
+            material_note=material_note,
+            view_count=view_count,
+            baseline_prompt=baseline_prompt,
+            cancel_event=self._prompt_ai_cancel,
+            image_items=list(image_items or []),
+        )
+
+    def _prompt_ai_status_base(self):
+        """状态栏前缀按「当前」模式重算，避免 AI 结果回来时接在别的提示后面。"""
+        return self.prompt_mode_status_text(
+            self.mode_combo.currentText(),
+            len(self.get_valid_reference_image_paths())
+        )
+
+    def _on_prompt_ai_delta(self, token, draft):
+        """流式增量：把「已生成的部分 + 材质尾」实时写进 Prompt 框。"""
+        if int(token) != int(self._prompt_ai_token):
+            return
+
+        if not self._prompt_ai_busy:
+            return
+
+        # 用户开始手改了，就别再覆盖他的输入
+        if not self.prompt_text_matches(self.prompt_edit.toPlainText()):
+            if not self._prompt_ai_user_edited:
+                self._prompt_ai_user_edited = True
+                self.log("Prompt 被手动修改，已停止流式写入", level=LOG_INFO, tag="PROMPT")
+            return
+
+        text = str(draft or "").rstrip() + str(self._prompt_ai_stream_tail or "")
+
+        self.prompt_edit.setPlainText(text)
+        self._prompt_ai_stream_text = text
+
+        # 光标跟到末尾，边生成边能看到最新的部分
+        try:
+            if not self.prompt_edit.hasFocus():
+                self.prompt_edit.moveCursor(QtGui.QTextCursor.MoveOperation.End)
+        except Exception:
+            pass
+
+    def _on_prompt_ai_finished(self, token, body, error):
+        # 过期请求（模式/参考图已经又变了）直接丢，但按钮要恢复可用
+        if int(token) != int(self._prompt_ai_token):
+            self.set_prompt_ai_busy(False)
+            return
+
+        self.set_prompt_ai_busy(False)
+
+        status = self._prompt_ai_status_base()
+        cancelled = (error == "已取消")
+
+        if error or not body:
+            # 中途停掉/失败时框里可能留着半截内容，还原成点按钮之前的样子
+            if not self._prompt_ai_user_edited and self.prompt_text_matches(self.prompt_edit.toPlainText()):
+                self.prompt_edit.setPlainText(self._prompt_ai_backup_text)
+                self._prompt_ai_stream_text = self._prompt_ai_backup_text
+
+            if cancelled:
+                self.status_label.setText(status + "（已停止，保留原提示词）")
+                self.log("已停止生成提示词", level=LOG_INFO, tag="PROMPT")
+            else:
+                self.status_label.setText(status + "（AI 生成失败，已保留原提示词）")
+                self.log("AI 提示词生成失败：{}".format(error or "返回空内容"), level=LOG_WARN, tag="PROMPT")
+            return
+
+        self._prompt_ai_last_body = body
+
+        user_edited = self._prompt_ai_user_edited or (
+            not self.prompt_text_matches(self.prompt_edit.toPlainText())
+        )
+
+        if user_edited:
+            self.status_label.setText(status + "（提示词已手动修改，AI 结果未覆盖）")
+            self.log(
+                "AI 提示词已生成，但 Prompt 已被手动修改，未覆盖（可在 Prompt 右键菜单里应用）",
+                level=LOG_INFO,
+                tag="PROMPT"
+            )
+            return
+
+        new_text = body + str(self._prompt_ai_stream_tail or "")
+
+        self.prompt_edit.setPlainText(new_text)
+        self._prompt_ai_stream_text = new_text
+        self.status_label.setText(status + "（AI 提示词已生成）")
+        self.log(
+            "AI 提示词已生成（model={} / {} 字）".format(
+                self.settings_data.get("prompt_model", ""),
+                len(new_text)
+            ),
+            level=LOG_INFO,
+            tag="PROMPT"
+        )
+
+    def rewrite_prompt_with_ai(self):
+        """「AI提示词」按钮：按当前模式 + 参考图让模型写一遍，保留用户填的材质说明。"""
+        # 生成中再点 = 停止：立刻还原并让在飞的结果作废，不等后台线程
+        if self._prompt_ai_busy:
+            self.abort_prompt_ai()
+            self._prompt_ai_token += 1
+            self.set_prompt_ai_busy(False)
+
+            if not self._prompt_ai_user_edited:
+                self.prompt_edit.setPlainText(self._prompt_ai_backup_text)
+                self._prompt_ai_stream_text = self._prompt_ai_backup_text
+
+            self.status_label.setText(self._prompt_ai_status_base() + "（已停止，保留原提示词）")
+            self.log("已停止生成提示词", level=LOG_INFO, tag="PROMPT")
+            return
+
         mode = self.mode_combo.currentText()
         ref_count = len(self.get_valid_reference_image_paths())
 
-        if mode == MODE_PROMPT_ONLY:
-            status = "提示词生成模式（参考图{}张）".format(ref_count)
-            target_prompt = DEFAULT_PROMPT_ONLY_REF_PROMPT if ref_count > 0 else DEFAULT_PROMPT_ONLY_PROMPT
-
-        elif mode == MODE_UV_GUIDE:
-            status = "UV贴图模式（参考图{}张）".format(ref_count)
-            target_prompt = DEFAULT_UV_GUIDE_REF_PROMPT if ref_count > 0 else DEFAULT_UV_GUIDE_PROMPT
-
-        elif mode == MODE_MULTI:
-            status = "多视角模式（参考图{}张）".format(ref_count)
-            target_prompt = DEFAULT_MULTI_REF_PROMPT if ref_count > 0 else DEFAULT_MULTI_PROMPT
-
-        else:
-            status = "单视角模式（参考图{}张）".format(ref_count)
-            target_prompt = DEFAULT_SINGLE_REF_PROMPT if ref_count > 0 else DEFAULT_SINGLE_PROMPT
-
-        self.status_label.setText(status)
-
-        current_text = self.prompt_edit.toPlainText()
-        is_untouched = (not current_text.strip()) or (current_text in self.default_prompt_candidates())
-
-        # 提示词与当前模式不匹配容易出错，切模式时不保留旧内容
-        if not force and not is_untouched:
-            self.status_label.setText(status + "（保留自定义提示词）")
+        available, reason = self.prompt_ai_available()
+        if not available:
+            self.set_status("无法用 AI 写提示词：{}".format(reason), write_log=True)
             return
 
-        self.prompt_edit.setPlainText(target_prompt)
+        material_note = self.current_prompt_material_note()
+
+        # 把当前截图 + 参考图一起发给文本模型，让它看着实际内容写
+        image_items = self.collect_prompt_ai_images()
+
+        # 记下点按钮前的原文：中途停止 / 失败时还原用
+        self._prompt_ai_backup_text = self.prompt_edit.toPlainText()
+        self._prompt_ai_stream_text = self._prompt_ai_backup_text
+        self._prompt_ai_user_edited = False
+        self._prompt_ai_stream_tail = self.build_prompt_stream_tail(mode, ref_count)
+
+        status = self.prompt_mode_status_text(mode, ref_count)
+        if image_items:
+            self.status_label.setText("{}（AI 正在看 {} 张图写提示词…）".format(status, len(image_items)))
+        else:
+            self.status_label.setText(status + "（AI 正在生成提示词…）")
+        self.set_prompt_ai_busy(True)
+
+        self.log(
+            "已请求 AI 写提示词（model={} / 图 {} 张{}）".format(
+                self.settings_data.get("prompt_model", ""),
+                len(image_items),
+                "" if not image_items else "：" + "、".join(
+                    os.path.basename(str(it.get("path", ""))) for it in image_items
+                )
+            ),
+            level=LOG_INFO,
+            tag="PROMPT"
+        )
+
+        self.start_prompt_ai_rewrite(
+            mode=mode,
+            ref_count=ref_count,
+            material_note=material_note,
+            baseline_prompt=self.template_body_for(self.prompt_template_for(mode, ref_count)),
+            image_items=image_items,
+        )
+
+    def apply_last_prompt_ai_result(self):
+        body = str(self._prompt_ai_last_body or "").strip()
+        if not body:
+            self.set_status("还没有可用的 AI 提示词结果", write_log=True)
+            return
+
+        material_note = self.current_prompt_material_note()
+        current_text = self.prompt_edit.toPlainText()
+
+        new_text = compose_prompt_with_material(body, material_note) if PROMPT_MATERIAL_MARKER in current_text else body
+
+        self._prompt_ai_token += 1
+        self.abort_prompt_ai()
+        self.set_prompt_ai_busy(False)
+        self.prompt_edit.setPlainText(new_text)
+        self._prompt_ai_stream_text = new_text
+        self.set_status("已应用上次的 AI 提示词", write_log=True)
+
+    def restore_default_prompt_template(self):
+        mode = self.mode_combo.currentText()
+        ref_count = len(self.get_valid_reference_image_paths())
+        material_note = self.current_prompt_material_note()
+
+        self._prompt_ai_token += 1
+        self.abort_prompt_ai()
+        self.set_prompt_ai_busy(False)
+
+        fallback_text = self.build_default_prompt_text(
+            self.prompt_template_for(mode, ref_count),
+            material_note
+        )
+        self.prompt_edit.setPlainText(fallback_text)
+        self._prompt_ai_stream_text = fallback_text
+        self.set_status(self.prompt_mode_status_text(mode, ref_count) + "（已恢复默认模板）", write_log=True)
+
+    def on_prompt_context_menu(self, pos):
+        menu = QtWidgets.QMenu(self.prompt_edit)
+
+        act_rewrite = menu.addAction("用 AI 重写提示词")
+        act_apply = menu.addAction("应用上次 AI 结果")
+        act_apply.setEnabled(bool(str(self._prompt_ai_last_body or "").strip()))
+
+        menu.addSeparator()
+        act_template = menu.addAction("恢复当前模式默认模板")
+
+        chosen = menu.exec(self.prompt_edit.mapToGlobal(pos))
+
+        if chosen is act_rewrite:
+            self.rewrite_prompt_with_ai()
+        elif chosen is act_apply:
+            self.apply_last_prompt_ai_result()
+        elif chosen is act_template:
+            self.restore_default_prompt_template()
 
     def refresh_reference_images_button_text(self):
         valid_paths = self.get_valid_reference_image_paths()
@@ -603,12 +1123,7 @@ class AIGenPanel(QtWidgets.QWidget):
             self.ref_images_btn.setToolTip("点击管理参考图")
 
     def update_mode_ui(self):
-        mode = self.mode_combo.currentText()
-        is_multi = (mode == MODE_MULTI)
-
-        self.multi_set_label.setVisible(is_multi)
-        self.multi_set_combo.setVisible(is_multi)
-
+        # 视角数量固定在 4，参考图按钮所有模式都可用
         self.ref_images_btn.setVisible(True)
         self.refresh_reference_images_button_text()
 
@@ -1357,6 +1872,7 @@ class AIGenPanel(QtWidgets.QWidget):
             "视角={} 使用当前相机基态切换方向 position={} ortho_h={:.4f}".format(
                 view_name, position, orthographic_height
             ),
+            level=LOG_DEBUG,
             tag="CAM"
         )
 
@@ -1600,6 +2116,7 @@ class AIGenPanel(QtWidgets.QWidget):
                     anchor["bbox_extent"][0], anchor["bbox_extent"][1], anchor["bbox_extent"][2],
                     anchor.get("size_source"),
                 ),
+                level=LOG_DEBUG,
                 tag="PROJ"
             )
         except Exception:
@@ -1752,6 +2269,8 @@ class AIGenPanel(QtWidgets.QWidget):
                 lines.append("Aspect: {}".format(record.get("aspect_ratio", "")))
             if record.get("image_size"):
                 lines.append("Size: {}".format(record.get("image_size", "")))
+            if record.get("quality"):
+                lines.append("Quality: {}".format(record.get("quality", "")))
             if record.get("prompt"):
                 lines.append("Prompt: {}".format(record.get("prompt", "")))
 
@@ -2041,6 +2560,8 @@ class AIGenPanel(QtWidgets.QWidget):
                 parts.append("Aspect: {}".format(record.get("aspect_ratio", "")))
             if record.get("image_size"):
                 parts.append("Size: {}".format(record.get("image_size", "")))
+            if record.get("quality"):
+                parts.append("Quality: {}".format(record.get("quality", "")))
             if record.get("prompt"):
                 parts.append("Prompt: {}".format(record.get("prompt", "")))
 
@@ -2558,7 +3079,7 @@ class AIGenPanel(QtWidgets.QWidget):
             self.refresh_apply_button_from_selection()
 
             if log_message:
-                self.log("图库已刷新", tag="GALLERY")
+                self.log("图库已刷新", level=LOG_DEBUG, tag="GALLERY")
         except Exception as e:
             self.log("加载缩略图失败: {}".format(e), level=LOG_ERROR, tag="GALLERY")
 
@@ -2567,7 +3088,8 @@ class AIGenPanel(QtWidgets.QWidget):
         self.refresh_prompt_by_mode_and_refs(force=True)
 
     def current_multiview_defs(self):
-        return MULTIVIEW_SET_4 if self.multi_set_combo.currentText() == "4视角" else MULTIVIEW_SET_6
+        # 面板只提供 4 视角（多视角映射固定 前/后/左/右）
+        return MULTIVIEW_SET_4
 
     def get_export_size_log2(self):
         text = self.size_combo.currentText().strip().upper()
@@ -2612,7 +3134,7 @@ class AIGenPanel(QtWidgets.QWidget):
         preset_url = self.get_uv_export_preset_url()
         export_dir = ensure_dir(os.path.join(output_dir, "_uv_export_tmp_" + unique_stamp()))
 
-        self.log("开始导出 BaseColor，导出目录: {}".format(export_dir))
+        self.log("开始导出 BaseColor，导出目录: {}".format(export_dir), level=LOG_DEBUG)
 
         config = {
             "exportPath": export_dir,
@@ -2654,10 +3176,12 @@ class AIGenPanel(QtWidgets.QWidget):
         for p in exported_files:
             low = os.path.basename(p).lower()
             if "basecolor" in low or "base_color" in low or "base color" in low:
-                self.log("BaseColor 导出完成: {}".format(p))
+                self.log("贴图导出完成: {}".format(ui_path_text(p)), tag="EXPORT")
                 return p, export_dir
 
-        self.log("未找到显式 BaseColor 文件，使用首个导出文件: {}".format(exported_files[0]))
+        # "2D View" 预设只输出一张 2D 视图合成图（文件名形如 xxx_2D_View.png），
+        # 本来就不带 basecolor 字样，直接用它即可
+        self.log("贴图导出完成: {}".format(ui_path_text(exported_files[0])), tag="EXPORT")
         return exported_files[0], export_dir
 
     def capture_multiview_views_group(self):
@@ -2730,7 +3254,7 @@ class AIGenPanel(QtWidgets.QWidget):
         self.add_capture_item(record, select=True, prepend=True, lazy_icon=False)
         self.switch_preview_tab(self.capture_page, keep_selection=True)
         self.status_label.setText("多视角截图完成（{} 张）".format(len(views)))
-        self.log("多视角截图完成: {} 张（逐视图独立生成模式）".format(len(views)), tag="CAP")
+        self.log("多视角截图完成: {} 张".format(len(views)), tag="CAP")
         return record
 
     def capture_uvguide_and_build_composite(self):
@@ -2787,7 +3311,8 @@ class AIGenPanel(QtWidgets.QWidget):
             atlas_manifest = build_multiview_atlas(
                 tile_records=temp_records,
                 atlas_path=tmp_atlas_path,
-                tile_size=DEFAULT_UV_GUIDE_TILE_SIZE
+                tile_size=DEFAULT_UV_GUIDE_TILE_SIZE,
+                crop_mode=(self.settings_data or {}).get("atlas_crop_mode", None)
             )
 
             shutil.copy2(tmp_atlas_path, atlas_saved_path)
@@ -2814,10 +3339,7 @@ class AIGenPanel(QtWidgets.QWidget):
             self.switch_preview_tab(self.capture_page, keep_selection=True)
             self.status_label.setText("UV主图 + 多视角参考图完成")
             self.log(
-                "UV 输入已创建: uv={} atlas={}".format(
-                    ui_path_text(record["uv_layout_path"]),
-                    ui_path_text(record["multiview_atlas_path"])
-                ),
+                "UV 输入已创建: {}".format(ui_path_text(record["multiview_atlas_path"])),
                 tag="CAP"
             )
             return record
@@ -2903,11 +3425,24 @@ class AIGenPanel(QtWidgets.QWidget):
     def refresh_client_settings(self):
         self.settings_data = load_plugin_settings()
         self._sync_log_runtime_settings()
+        self._apply_proxy_setting()
         self.client = self.build_client_from_settings(self.settings_data)
 
         invalid_values = {"", "API_KEY", "YOUR_API_KEY", "None", "null"}
         if (self.client.api_key or "").strip() in invalid_values:
             self.client.api_key = ""
+
+    def _apply_proxy_setting(self):
+        """把设置里的代理配置注入 http_utils"""
+        try:
+            applied = set_http_proxy(
+                proxy_url=self.settings_data.get("proxy_url", ""),
+                proxy_mode=self.settings_data.get("proxy_mode", PROXY_MODE_SYSTEM),
+            )
+            log_debug("HTTP", "代理模式: {}".format(applied))
+        except Exception:
+            log_debug("HTTP", "应用代理设置失败，已忽略")
+
 
     def cleanup_pending_job_temp_files(self, ctx=None):
         ctx = ctx or {}
@@ -3261,13 +3796,15 @@ class AIGenPanel(QtWidgets.QWidget):
         if image_size not in ("1K", "2K", "4K"):
             image_size = DEFAULT_IMAGE_SIZE
 
-        if model == "gpt-image-2":
+        if is_gpt_image_1k_model(model):
+            # 只支持 1K
             return "1K"
 
-        if model == "gpt-image-2-vip":
+        if is_gpt_image_hires_model(model):
+            # 支持 1K / 2K / 4K
             return image_size
 
-        if model in ("nano-banana-2", "nano-banana-pro"):
+        if model in ("nano-banana-2.1", "nano-banana-pro"):
             return image_size
 
         return DEFAULT_IMAGE_SIZE
@@ -3304,7 +3841,7 @@ class AIGenPanel(QtWidgets.QWidget):
         return "当前视角：{}\n\n{}".format(label, base_prompt)
 
     def _generate_multiview_group_record(self, views, prompt, model, aspect_ratio, image_size,
-                                         output_dir, ctx, progress_cb, cancel_cb, client=None):
+                                         output_dir, ctx, progress_cb, cancel_cb, client=None, quality=None):
         client = client or self.client
         ensure_dir(output_dir)
         stamp = unique_stamp()
@@ -3360,7 +3897,8 @@ class AIGenPanel(QtWidgets.QWidget):
                                 image_size=image_size,
                                 shut_progress=True,
                                 progress_cb=pcb,
-                                cancel_cb=cancel_cb
+                                cancel_cb=cancel_cb,
+                                quality=quality
                             )
                         else:
                             image_bytes = client.generate_from_image(
@@ -3371,7 +3909,8 @@ class AIGenPanel(QtWidgets.QWidget):
                                 image_size=image_size,
                                 shut_progress=True,
                                 progress_cb=pcb,
-                                cancel_cb=cancel_cb
+                                cancel_cb=cancel_cb,
+                                quality=quality
                             )
                         self.note_submit_result(True)
                         break
@@ -3486,6 +4025,7 @@ class AIGenPanel(QtWidgets.QWidget):
             "model": model,
             "aspect_ratio": aspect_ratio,
             "image_size": image_size,
+            "quality": quality or "",
             "camera_state": None,
             "meta_path": meta_path,
             "reference_image_paths": list(ctx.get("reference_image_paths", [])),
@@ -3544,6 +4084,7 @@ class AIGenPanel(QtWidgets.QWidget):
         model = self.model_combo.currentText().strip()
         aspect_ratio = str(aspect_ratio_override or "auto").strip() or "auto"
         image_size = self.size_combo.currentText().strip().upper()
+        quality = self.current_quality(model)
 
         fixed_image_size = self.normalize_model_image_size(model, image_size)
         if fixed_image_size != image_size:
@@ -3566,8 +4107,8 @@ class AIGenPanel(QtWidgets.QWidget):
         provider = self.settings_data.get("provider", "")
 
         tlog(
-            "开始生成: mode={} provider={} model={} size={} aspect={} images={}".format(
-                mode_name, provider, model, image_size, aspect_ratio, len(submit_image_paths)
+            "开始生成: mode={} provider={} model={} size={} quality={} aspect={} images={}".format(
+                mode_name, provider, model, image_size, quality or "-", aspect_ratio, len(submit_image_paths)
             ),
             tag="GEN"
         )
@@ -3626,7 +4167,8 @@ class AIGenPanel(QtWidgets.QWidget):
                         ctx=ctx,
                         progress_cb=progress_cb,
                         cancel_cb=cancel_cb,
-                        client=client
+                        client=client,
+                        quality=quality
                     )
                     self.gen_queue.put({
                         "type": "finished",
@@ -3657,7 +4199,8 @@ class AIGenPanel(QtWidgets.QWidget):
                                     image_size=image_size,
                                     shut_progress=True,
                                     progress_cb=progress_cb,
-                                    cancel_cb=cancel_cb
+                                    cancel_cb=cancel_cb,
+                                    quality=quality
                                 )
                             else:
                                 image_bytes = client.generate_from_images(
@@ -3668,7 +4211,8 @@ class AIGenPanel(QtWidgets.QWidget):
                                     image_size=image_size,
                                     shut_progress=True,
                                     progress_cb=progress_cb,
-                                    cancel_cb=cancel_cb
+                                    cancel_cb=cancel_cb,
+                                    quality=quality
                                 )
                         else:
                             image_bytes = client.generate_from_prompt(
@@ -3678,7 +4222,8 @@ class AIGenPanel(QtWidgets.QWidget):
                                 image_size=image_size,
                                 shut_progress=True,
                                 progress_cb=progress_cb,
-                                cancel_cb=cancel_cb
+                                cancel_cb=cancel_cb,
+                                quality=quality
                             )
 
                         self.note_submit_result(True)
@@ -3729,6 +4274,7 @@ class AIGenPanel(QtWidgets.QWidget):
                     "model": model,
                     "aspect_ratio": aspect_ratio,
                     "image_size": image_size,
+                    "quality": quality or "",
                     "camera_state": camera_state or None,
                     "meta_path": meta_path,
                     "reference_image_paths": list(ctx.get("reference_image_paths", [])),
@@ -4535,8 +5081,19 @@ class AIGenPanel(QtWidgets.QWidget):
         }))
         save_plugin_settings(self.settings_data)
 
+    def on_quality_changed(self, text):
+        value = str(text or "").strip().lower()
+        if value not in ALLOWED_QUALITIES:
+            return
+
+        self.settings_data = merge_plugin_settings(dict(self.settings_data, **{
+            "default_quality": value
+        }))
+        save_plugin_settings(self.settings_data)
+
     def on_model_changed(self, text):
         self.update_size_combo_state()
+        self.update_quality_combo_state()
 
         model = str(text or "").strip()
         if model not in ALLOWED_MODELS:
@@ -4545,6 +5102,14 @@ class AIGenPanel(QtWidgets.QWidget):
         self.settings_data = merge_plugin_settings(dict(self.settings_data, **{
             "default_model": model
         }))
+
+        # 换模型后质量可能被回落到该模型支持的档位，把回落后的值一起存下来
+        quality = self.quality_combo.currentText().strip().lower()
+        if quality in ALLOWED_QUALITIES:
+            self.settings_data = merge_plugin_settings(dict(self.settings_data, **{
+                "default_quality": quality
+            }))
+
         save_plugin_settings(self.settings_data)
 
     def cleanup(self):

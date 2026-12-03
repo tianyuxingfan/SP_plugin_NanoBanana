@@ -47,7 +47,16 @@ except Exception:
     sp_export = None
 
 from PySide6 import QtWidgets, QtCore, QtGui
-from ai_view_to_paint.config import DEFAULT_IMAGE_SIZE, DEFAULT_POLL_INTERVAL, DEFAULT_POLL_TIMEOUT, PROVIDER_GRSAI, RESULT_PATH, SUBMIT_PATH
+from ai_view_to_paint.config import (
+    DEFAULT_IMAGE_SIZE, DEFAULT_POLL_INTERVAL, DEFAULT_POLL_TIMEOUT, PROVIDER_GRSAI, RESULT_PATH, SUBMIT_PATH,
+    MODEL_QUALITY_OPTIONS, normalize_quality_for_model,
+    GPT_IMAGE_MODELS, GPT_IMAGE_HIRES_MODELS,
+    is_gpt_image_model as cfg_is_gpt_image_model,
+    is_gpt_image_hires_model as cfg_is_gpt_image_hires_model,
+    GPT_IMAGE_BASE_1K, GPT_IMAGE_HIRES_1K, GPT_IMAGE_HIRES_2K, GPT_IMAGE_HIRES_4K,
+    GPT_IMAGE_PIXEL_ALIGN, GPT_IMAGE_PIXEL_MAX_RATIO, GPT_IMAGE_PIXEL_MAX_SIDE,
+    GPT_IMAGE_PIXEL_MAX_TOTAL, GPT_IMAGE_PIXEL_MIN_TOTAL,
+)
 from ai_view_to_paint.http_utils import http_get_bytes, http_get_json, http_post_json, http_post_multipart
 from ai_view_to_paint.log_utils import log_debug, log_info, short_json, short_text
 from ai_view_to_paint.utils import merge_plugin_settings, parse_sse_data_json_lines, read_binary
@@ -89,13 +98,95 @@ class NanoBananaClient(object):
 
         return headers
 
+    # 当前支持的 gpt-image 系列模型（gpt-image-2 / gpt-image-2-vip 已被上游下线）
+    # 分组定义在 config，这里只做引用，避免同一份模型清单在多处各写一遍
+    GPT_IMAGE_MODELS = GPT_IMAGE_MODELS
+
+    # 支持 1K/2K/4K 像素值、不支持 "16:9" 这类比例的模型
+    GPT_IMAGE_HIRES_MODELS = GPT_IMAGE_HIRES_MODELS
+
     def is_gpt_image_model(self, model):
-        return str(model or "").strip().lower() in ("gpt-image-2", "gpt-image-2-vip")
+        return cfg_is_gpt_image_model(model)
+
+    def is_gpt_image_hires_model(self, model):
+        """gpt-image-x-flare / gpt-image-x-sunburst：只接受 1-4K 像素值，不接受比例"""
+        return cfg_is_gpt_image_hires_model(model)
+
+    # 按官方文档的质量白名单（nano-banana 系列不在表内 -> 不支持）
+    MODEL_QUALITY_OPTIONS = MODEL_QUALITY_OPTIONS
+
+    def resolve_quality(self, quality, model):
+        """把质量值校正到当前模型支持的范围；模型不支持时返回 None（不下发该字段）。"""
+        return normalize_quality_for_model(model, quality)
 
     def get_submit_path_by_model(self, model):
         return self.submit_path
 
-    def normalize_gpt_image_aspect_ratio_pixels(self, aspect_ratio, image_size="1K", model="gpt-image-2"):
+    def clamp_gpt_image_pixels(self, value):
+        """按文档约束兜底校正像素值：
+        最大边 <= 3840px、两条边均为 16 的倍数、长短边比 <= 3:1、总像素 655360 ~ 8294400。
+        只用于支持 1-4K 像素值的模型（gpt-image-x-flare / gpt-image-x-sunburst）。
+        """
+        text = str(value or "").strip().lower().replace("*", "x").replace("\u00d7", "x")
+        if "x" not in text:
+            return "1024x1024"
+
+        w_text, h_text = text.split("x", 1)
+        try:
+            w = int(float(w_text.strip()))
+            h = int(float(h_text.strip()))
+        except Exception:
+            return "1024x1024"
+
+        if w <= 0 or h <= 0:
+            return "1024x1024"
+
+        # 最大边长 <= 3840
+        overflow = max(w, h) / float(GPT_IMAGE_PIXEL_MAX_SIDE)
+        if overflow > 1.0:
+            w = int(w / overflow)
+            h = int(h / overflow)
+
+        # 长短边比 <= 3:1
+        long_side = max(w, h)
+        short_side = min(w, h)
+        if short_side > 0 and long_side / float(short_side) > GPT_IMAGE_PIXEL_MAX_RATIO:
+            capped = int(short_side * GPT_IMAGE_PIXEL_MAX_RATIO)
+            if long_side == w:
+                w = capped
+            else:
+                h = capped
+
+        # 总像素下限 655360（等比放大）
+        total = w * h
+        if total < GPT_IMAGE_PIXEL_MIN_TOTAL:
+            scale = (GPT_IMAGE_PIXEL_MIN_TOTAL / float(total)) ** 0.5
+            w = int(w * scale)
+            h = int(h * scale)
+
+        # 总像素上限 8294400（等比缩小）
+        total = w * h
+        if total > GPT_IMAGE_PIXEL_MAX_TOTAL:
+            scale = (GPT_IMAGE_PIXEL_MAX_TOTAL / float(total)) ** 0.5
+            w = int(w * scale)
+            h = int(h * scale)
+
+        # 两条边对齐到 16 的倍数
+        w = max(GPT_IMAGE_PIXEL_ALIGN, int(round(w / float(GPT_IMAGE_PIXEL_ALIGN))) * GPT_IMAGE_PIXEL_ALIGN)
+        h = max(GPT_IMAGE_PIXEL_ALIGN, int(round(h / float(GPT_IMAGE_PIXEL_ALIGN))) * GPT_IMAGE_PIXEL_ALIGN)
+
+        # 对齐后仍越界（缩放到上限附近时四舍五入导致）就逐档回落
+        for _ in range(512):
+            if max(w, h) <= GPT_IMAGE_PIXEL_MAX_SIDE and w * h <= GPT_IMAGE_PIXEL_MAX_TOTAL:
+                break
+            if w >= h:
+                w = max(GPT_IMAGE_PIXEL_ALIGN, w - GPT_IMAGE_PIXEL_ALIGN)
+            else:
+                h = max(GPT_IMAGE_PIXEL_ALIGN, h - GPT_IMAGE_PIXEL_ALIGN)
+
+        return "{}x{}".format(w, h)
+
+    def normalize_gpt_image_aspect_ratio_pixels(self, aspect_ratio, image_size="1K", model="gpt-image-2.6"):
         ratio = str(aspect_ratio or "").strip().lower()
         size = str(image_size or "").strip().upper()
         model = str(model or "").strip().lower()
@@ -103,70 +194,17 @@ class NanoBananaClient(object):
         if not ratio or ratio == "auto":
             ratio = "1:1"
 
-        is_vip = model == "gpt-image-2-vip"
+        if self.is_gpt_image_hires_model(model):
+            if size == "4K":
+                pixels = GPT_IMAGE_HIRES_4K.get(ratio) or GPT_IMAGE_HIRES_4K["1:1"]
+            elif size == "2K":
+                pixels = GPT_IMAGE_HIRES_2K.get(ratio) or GPT_IMAGE_HIRES_2K["1:1"]
+            else:
+                pixels = GPT_IMAGE_HIRES_1K.get(ratio) or GPT_IMAGE_HIRES_1K["1:1"]
+            return self.clamp_gpt_image_pixels(pixels)
 
-        table_1k = {
-            "1:1": "1024x1024",
-            "16:9": "1774x887",
-            "9:16": "887x1774",
-            "3:2": "1536x1024",
-            "2:3": "1024x1536",
-            "21:9": "2048x880",
-            "9:21": "880x2048",
-            "1:3": "688x2048",
-            "3:1": "2048x688",
-            "2:1": "2048x1024",
-            "1:2": "1024x2048",
-            "4:3": "1365x1024",
-            "3:4": "1024x1365",
-            "5:4": "1280x1024",
-            "4:5": "1024x1280",
-        }
-
-        table_2k = {
-            "1:1": "2048x2048",
-            "16:9": "2048x1152",
-            "9:16": "1152x2048",
-            "3:2": "2048x1360",
-            "2:3": "1360x2048",
-            "21:9": "2048x880",
-            "9:21": "880x2048",
-            "1:3": "688x2048",
-            "3:1": "2048x688",
-            "2:1": "2048x1024",
-            "1:2": "1024x2048",
-            "4:3": "2048x1536",
-            "3:4": "1536x2048",
-            "5:4": "2048x1638",
-            "4:5": "1638x2048",
-        }
-
-        table_4k = {
-            "1:1": "2880x2880",
-            "16:9": "3840x2160",
-            "9:16": "2160x3840",
-            "3:2": "3504x2336",
-            "2:3": "2336x3504",
-            "21:9": "3840x1648",
-            "9:21": "1648x3840",
-            "1:3": "1280x3840",
-            "3:1": "3840x1280",
-            "2:1": "3840x1920",
-            "1:2": "1920x3840",
-            "4:3": "3840x2880",
-            "3:4": "2880x3840",
-            "5:4": "3840x3072",
-            "4:5": "3072x3840",
-        }
-
-        if not is_vip:
-            return table_1k.get(ratio, "1024x1024")
-
-        if size == "4K":
-            return table_4k.get(ratio, "2880x2880")
-        if size == "2K":
-            return table_2k.get(ratio, "2048x2048")
-        return table_1k.get(ratio, "1024x1024")
+        # gpt-image-2.6：只支持 1K
+        return GPT_IMAGE_BASE_1K.get(ratio) or GPT_IMAGE_BASE_1K["1:1"]
 
     def normalize_aspect_ratio_for_gpt_image(self, aspect_ratio):
         text = str(aspect_ratio or "").strip().lower()
@@ -274,7 +312,7 @@ class NanoBananaClient(object):
         return b64
 
     def submit_task_common(self, prompt, model, aspect_ratio, image_size, urls=None, shut_progress=True,
-                           cancel_cb=None):
+                           cancel_cb=None, quality=None):
         if cancel_cb and cancel_cb():
             raise RuntimeError("已取消")
 
@@ -282,6 +320,9 @@ class NanoBananaClient(object):
         url = self.api_base + self.submit_path
 
         images = list(urls or [])
+
+        # quality 只有部分 gpt-image 模型支持，不支持时不下发（避免上游直接报错）
+        resolved_quality = self.resolve_quality(quality, model)
 
         if self.is_gpt_image_model(model):
             payload = {
@@ -304,6 +345,9 @@ class NanoBananaClient(object):
                 "imageSize": str(image_size or DEFAULT_IMAGE_SIZE).strip().upper(),
                 "replyType": "async"
             }
+
+        if resolved_quality:
+            payload["quality"] = resolved_quality
 
         log_info("API", "提交任务: provider=grsai model={} images={}".format(model, len(images)))
         log_debug("API", "GRSAI submit url={} payload={}".format(
@@ -378,7 +422,7 @@ class NanoBananaClient(object):
         raise RuntimeError("提交接口返回不是 JSON，也不是可解析的 stream: {}".format(short_text(text, 1200)))
 
     def submit_task_multi(self, image_paths, prompt, model, aspect_ratio, image_size, shut_progress=True,
-                          cancel_cb=None):
+                          cancel_cb=None, quality=None):
         urls = []
 
         force_data_url = self.is_gpt_image_model(model)
@@ -398,11 +442,12 @@ class NanoBananaClient(object):
             image_size=image_size,
             urls=urls if urls else None,
             shut_progress=shut_progress,
-            cancel_cb=cancel_cb
+            cancel_cb=cancel_cb,
+            quality=quality
         )
 
     def generate_from_images(self, image_paths, prompt, model, aspect_ratio, image_size, shut_progress=True,
-                             progress_cb=None, cancel_cb=None):
+                             progress_cb=None, cancel_cb=None, quality=None):
         if not self.api_key:
             raise RuntimeError("API Key 为空")
 
@@ -413,7 +458,8 @@ class NanoBananaClient(object):
             aspect_ratio=aspect_ratio,
             image_size=image_size,
             shut_progress=shut_progress,
-            cancel_cb=cancel_cb
+            cancel_cb=cancel_cb,
+            quality=quality
         )
 
         if progress_cb:
@@ -426,7 +472,8 @@ class NanoBananaClient(object):
 
         return self.download_image(image_url, cancel_cb=cancel_cb)
 
-    def submit_task(self, image_path, prompt, model, aspect_ratio, image_size, shut_progress=True, cancel_cb=None):
+    def submit_task(self, image_path, prompt, model, aspect_ratio, image_size, shut_progress=True, cancel_cb=None,
+                    quality=None):
         image_b64 = self.image_file_to_base64(
             image_path,
             force_data_url_prefix=self.is_gpt_image_model(model)
@@ -439,7 +486,8 @@ class NanoBananaClient(object):
             image_size=image_size,
             urls=[image_b64],
             shut_progress=shut_progress,
-            cancel_cb=cancel_cb
+            cancel_cb=cancel_cb,
+            quality=quality
         )
 
     def query_result(self, task_id, cancel_cb=None):
@@ -581,7 +629,7 @@ class NanoBananaClient(object):
         return http_get_bytes(image_url, timeout=30)
 
     def generate_from_prompt(self, prompt, model, aspect_ratio, image_size, shut_progress=True, progress_cb=None,
-                             cancel_cb=None):
+                             cancel_cb=None, quality=None):
         if not self.api_key:
             raise RuntimeError("API Key 为空")
 
@@ -592,7 +640,8 @@ class NanoBananaClient(object):
             image_size=image_size,
             urls=None,
             shut_progress=shut_progress,
-            cancel_cb=cancel_cb
+            cancel_cb=cancel_cb,
+            quality=quality
         )
 
         if progress_cb:
@@ -605,7 +654,7 @@ class NanoBananaClient(object):
 
         return self.download_image(image_url, cancel_cb=cancel_cb)
 
-    def generate_from_image(self, image_path, prompt, model, aspect_ratio, image_size, shut_progress=True, progress_cb=None, cancel_cb=None):
+    def generate_from_image(self, image_path, prompt, model, aspect_ratio, image_size, shut_progress=True, progress_cb=None, cancel_cb=None, quality=None):
         if not self.api_key:
             raise RuntimeError("API Key 为空")
 
@@ -616,7 +665,8 @@ class NanoBananaClient(object):
             aspect_ratio=aspect_ratio,
             image_size=image_size,
             shut_progress=shut_progress,
-            cancel_cb=cancel_cb
+            cancel_cb=cancel_cb,
+            quality=quality
         )
 
         if progress_cb:

@@ -47,7 +47,7 @@ except Exception:
     sp_export = None
 
 from PySide6 import QtWidgets, QtCore, QtGui
-from ai_view_to_paint.config import DEFAULT_ATLAS_BG, DEFAULT_MULTI_TILE_SIZE, MULTIVIEW_MAX_UPSCALE, MULTIVIEW_PACK_GAP, MULTIVIEW_PACK_OUTER_PADDING, MULTIVIEW_PACK_SIDE_4, MULTIVIEW_PACK_SIDE_6, MULTIVIEW_SUBJECT_BG_TOLERANCE, MULTIVIEW_SUBJECT_PADDING, MULTIVIEW_SUBJECT_SAMPLE_STEP, MULTIVIEW_VIEWPORT_TRIM_BOTTOM, MULTIVIEW_VIEWPORT_TRIM_LEFT, MULTIVIEW_VIEWPORT_TRIM_RIGHT, MULTIVIEW_VIEWPORT_TRIM_TOP
+from ai_view_to_paint.config import DEFAULT_ATLAS_BG, DEFAULT_MULTI_TILE_SIZE, MULTIVIEW_ATLAS_CROP_MODE, MULTIVIEW_MAX_UPSCALE, MULTIVIEW_PACK_GAP, MULTIVIEW_PACK_OUTER_PADDING, MULTIVIEW_PACK_SIDE_4, MULTIVIEW_PACK_SIDE_6, MULTIVIEW_SUBJECT_BG_TOLERANCE, MULTIVIEW_SUBJECT_MIN_KEEP_RATIO, MULTIVIEW_SUBJECT_MAX_TRIM_RATIO, MULTIVIEW_SUBJECT_PADDING, MULTIVIEW_SUBJECT_SAFE_PADDING, MULTIVIEW_SUBJECT_SAMPLE_STEP, MULTIVIEW_VIEWPORT_TRIM_BOTTOM, MULTIVIEW_VIEWPORT_TRIM_LEFT, MULTIVIEW_VIEWPORT_TRIM_RIGHT, MULTIVIEW_VIEWPORT_TRIM_TOP
 from ai_view_to_paint.utils import now_str_readable
 
 def sanitize_png_bytes(data):
@@ -103,6 +103,62 @@ def load_pixmap_safe(path):
     if pixmap.isNull():
         raise RuntimeError("无法加载图片: {}".format(path))
     return pixmap
+
+
+def encode_image_for_api(path, max_side=1024, jpeg_quality=85):
+    """把本地图片压成 data URL，给多模态文本模型当图片输入。
+
+    先按最长边缩到 max_side，再以 JPEG 编码（体积小、上传快）；
+    QImage 读不出来时退化成原文件直传，尽量不让整个流程断掉。
+    """
+    text_path = str(path or "").strip()
+    if not text_path or not os.path.exists(text_path):
+        raise RuntimeError("图片不存在: {}".format(text_path))
+
+    mime_by_ext = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+        ".bmp": "image/bmp",
+    }
+
+    def raw_data_url():
+        ext = os.path.splitext(text_path)[1].lower()
+        mime = mime_by_ext.get(ext, "image/jpeg")
+        with open(text_path, "rb") as f:
+            raw = f.read()
+        return "data:{};base64,{}".format(mime, base64.b64encode(raw).decode("utf-8"))
+
+    try:
+        image = QtGui.QImage(text_path)
+    except Exception:
+        image = None
+
+    if image is None or image.isNull():
+        return raw_data_url()
+
+    try:
+        limit = max(128, int(max_side))
+        if max(image.width(), image.height()) > limit:
+            image = image.scaled(
+                QtCore.QSize(limit, limit),
+                QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+                QtCore.Qt.TransformationMode.SmoothTransformation
+            )
+
+        byte_array = QtCore.QByteArray()
+        buffer = QtCore.QBuffer(byte_array)
+        buffer.open(QtCore.QIODevice.OpenModeFlag.WriteOnly)
+        ok = image.save(buffer, "JPG", quality=int(jpeg_quality))
+        buffer.close()
+
+        if ok and not byte_array.isEmpty():
+            return "data:image/jpeg;base64,{}".format(base64.b64encode(bytes(byte_array)).decode("utf-8"))
+    except Exception:
+        pass
+
+    return raw_data_url()
 
 
 def fit_pixmap_to_canvas(pixmap, width, height, bg="#000000"):
@@ -310,11 +366,31 @@ def detect_subject_bbox_from_border_floodfill(
     grid_w = int(math.ceil(float(w) / float(step)))
     grid_h = int(math.ceil(float(h) / float(step)))
 
-    def sample_cell_rgb(cx, cy):
-        px = min(w - 1, cx * step + step // 2)
+    # 预先采样一次像素网格。QImage.pixel 直接返回整型 QRgb，比每格都构造 QColor 快得多，
+    # 后面的"安全裁切框"扫描也要复用这份采样结果。
+    grid_px = [0] * (grid_w * grid_h)
+    for cy in range(grid_h):
         py = min(h - 1, cy * step + step // 2)
-        c = QtGui.QColor(image.pixel(px, py))
-        return [c.red(), c.green(), c.blue()]
+        base = cy * grid_w
+        for cx in range(grid_w):
+            grid_px[base + cx] = image.pixel(min(w - 1, cx * step + step // 2), py)
+
+    br = int(bg_rgb[0])
+    bg_g = int(bg_rgb[1])
+    bb = int(bg_rgb[2])
+
+    # 判定"这一格绝不是主体"用的严格容差：比泛洪的容差小得多。
+    # 泛洪容差偏松（为了不漏背景），会把主体的暗部/灰部也算成背景；
+    # 严格容差只认"和背景色几乎一模一样"的格子，用它算出来的裁切框才不会切到主体。
+    tight_tol = max(0, min(tol, tol // 3))
+
+    def cell_near(idx, t):
+        v = grid_px[idx]
+        return (
+            abs(((v >> 16) & 0xFF) - br) <= t and
+            abs(((v >> 8) & 0xFF) - bg_g) <= t and
+            abs((v & 0xFF) - bb) <= t
+        )
 
     visited = [[False for _ in range(grid_w)] for _ in range(grid_h)]
     is_bg = [[False for _ in range(grid_w)] for _ in range(grid_h)]
@@ -327,8 +403,7 @@ def detect_subject_bbox_from_border_floodfill(
         if visited[cy][cx]:
             return
         visited[cy][cx] = True
-        rgb = sample_cell_rgb(cx, cy)
-        if _color_near_rgb(rgb, bg_rgb, tol):
+        if cell_near(cy * grid_w + cx, tol):
             is_bg[cy][cx] = True
             q.append((cx, cy))
 
@@ -348,8 +423,7 @@ def detect_subject_bbox_from_border_floodfill(
             if visited[ny][nx]:
                 continue
             visited[ny][nx] = True
-            rgb = sample_cell_rgb(nx, ny)
-            if _color_near_rgb(rgb, bg_rgb, tol):
+            if cell_near(ny * grid_w + nx, tol):
                 is_bg[ny][nx] = True
                 q.append((nx, ny))
 
@@ -446,19 +520,16 @@ def detect_subject_bbox_from_border_floodfill(
     if not keep:
         keep = list(components)
 
-    def comp_score(c):
-        area_score = float(c["count"])
-        center_penalty = c["dist2"] * 0.35
-        border_penalty = 0.0
-        if c["touches_border"]:
-            border_penalty += area_score * 0.25
-        return area_score - center_penalty - border_penalty
+    # 取所有"算得上主体"的连通块的并集，而不是只取最大的那一块。
+    # 旧逻辑只保留得分最高的一块，主体被拆成多个连通块时（武器/四肢/配件、
+    # 或被背景色切断的暗部）其余部分会被完全裁掉，表现就是"主体被裁没了"。
+    min_cx = min(c["bbox"][0] for c in keep)
+    min_cy = min(c["bbox"][1] for c in keep)
+    max_cx = max(c["bbox"][0] + c["bbox"][2] - 1 for c in keep)
+    max_cy = max(c["bbox"][1] + c["bbox"][3] - 1 for c in keep)
 
-    best = max(keep, key=comp_score)
-
-    min_cx, min_cy, bbox_w, bbox_h = best["bbox"]
-    max_cx = min_cx + bbox_w - 1
-    max_cy = min_cy + bbox_h - 1
+    touches_border = any(c["touches_border"] for c in keep)
+    fg_cells = sum(c["count"] for c in keep)
 
     x0 = max(0, min_cx * step - pad)
     y0 = max(0, min_cy * step - pad)
@@ -468,15 +539,68 @@ def detect_subject_bbox_from_border_floodfill(
     x1 = max(x0 + 1, x1)
     y1 = max(y0 + 1, y1)
 
+    # ---- 安全裁切框：只认"和背景色几乎完全一致"的格子 ----
+    # 这样算出来的框一定包住主体（宁可多留白），用来做默认的 safe 裁切。
+    first_row = grid_h
+    last_row = -1
+    first_col = grid_w
+    last_col = -1
+
+    for cy in range(grid_h):
+        base = cy * grid_w
+        for cx in range(grid_w):
+            v = grid_px[base + cx]
+            if (abs(((v >> 16) & 0xFF) - br) <= tight_tol and
+                    abs(((v >> 8) & 0xFF) - bg_g) <= tight_tol and
+                    abs((v & 0xFF) - bb) <= tight_tol):
+                continue
+            if cy < first_row:
+                first_row = cy
+            if cy > last_row:
+                last_row = cy
+            if cx < first_col:
+                first_col = cx
+            if cx > last_col:
+                last_col = cx
+
+    safe_rect = None
+    if last_row >= 0 and last_col >= 0:
+        sx0 = max(0, first_col * step - pad)
+        sy0 = max(0, first_row * step - pad)
+        sx1 = min(w, (last_col + 1) * step + pad)
+        sy1 = min(h, (last_row + 1) * step + pad)
+        safe_rect = [sx0, sy0, max(1, sx1 - sx0), max(1, sy1 - sy0)]
+
     return [x0, y0, x1 - x0, y1 - y0], {
         "bg_rgb": bg_rgb,
         "bg_hex": _rgb_to_hex(bg_rgb),
+        "touches_border": touches_border,
+        "component_count": len(keep),
+        "fg_cells": fg_cells,
+        "grid_size": [grid_w, grid_h],
+        "tight_tolerance": tight_tol,
+        "safe_rect": safe_rect,
     }
 
 
-def crop_subject_from_capture(pixmap):
+def crop_subject_from_capture(pixmap, mode=None, padding=None):
+    """裁掉视口截图里的空白，得到主体附近的画面。
+
+    mode:
+      * ``"safe"``（默认）：只裁"确定是背景"的外圈留白，主体完整保留。
+        判定方式：只有和背景色几乎完全一致（严格容差）的格子才算背景，
+        主体的暗部、灰部、被背景色切断的部件都会算成内容。另外还有两道兜底：
+        每一边最多只裁 :data:`MULTIVIEW_SUBJECT_MAX_TRIM_RATIO` 的比例；
+        裁完面积太小（误检）就退回整帧。
+      * ``"subject"``：旧行为，紧贴主体包围盒裁切（容差偏松，可能切到主体）。
+      * ``"off"``：完全不裁，只做视口边框 trim。
+    """
     if pixmap is None or pixmap.isNull():
         raise RuntimeError("crop_subject_from_capture 输入图片无效")
+
+    mode = str(mode or MULTIVIEW_ATLAS_CROP_MODE or "safe").strip().lower()
+    if mode in ("none", "full", "keep", "disabled"):
+        mode = "off"
 
     trimmed, trim_meta = trim_pixmap_margins(
         pixmap,
@@ -486,28 +610,99 @@ def crop_subject_from_capture(pixmap):
         bottom=MULTIVIEW_VIEWPORT_TRIM_BOTTOM
     )
 
-    crop_rect_in_trimmed, bg_meta = detect_subject_bbox_from_border_floodfill(
+    trim_rect = trim_meta.get("trim_rect", [0, 0, pixmap.width(), pixmap.height()])
+    trimmed_w = trimmed.width()
+    trimmed_h = trimmed.height()
+
+    bg_meta = {}
+
+    def _return_full(reason):
+        return trimmed, {
+            "original_capture_size": trim_meta.get("original_size", [pixmap.width(), pixmap.height()]),
+            "trim_rect_in_capture": trim_rect,
+            # 没裁 -> 裁切框就是 trim 后的整框
+            "crop_rect_in_capture": [int(trim_rect[0]), int(trim_rect[1]), trimmed_w, trimmed_h],
+            "crop_mode": mode,
+            "crop_reason": reason,
+            "bg_rgb": bg_meta.get("bg_rgb", [36, 36, 36]),
+            "bg_hex": bg_meta.get("bg_hex", DEFAULT_ATLAS_BG),
+        }
+
+    if mode == "off":
+        return _return_full("disabled")
+
+    if padding is None:
+        padding = MULTIVIEW_SUBJECT_PADDING if mode == "subject" else MULTIVIEW_SUBJECT_SAFE_PADDING
+
+    crop_rect, bg_meta = detect_subject_bbox_from_border_floodfill(
         trimmed,
         tolerance=MULTIVIEW_SUBJECT_BG_TOLERANCE,
-        padding=MULTIVIEW_SUBJECT_PADDING,
+        padding=padding,
         sample_step=MULTIVIEW_SUBJECT_SAMPLE_STEP
     )
 
-    cx, cy, cw, ch = [int(v) for v in crop_rect_in_trimmed]
-    cropped = trimmed.copy(cx, cy, cw, ch)
+    if mode == "safe":
+        # safe 模式用"严格容差"算出的框：它只承认和背景色几乎完全一致的格子是背景，
+        # 主体的暗部/灰部一律算内容，所以按它裁不会切到主体。
+        safe_rect = bg_meta.get("safe_rect")
+        if safe_rect:
+            crop_rect = safe_rect
 
-    trim_rect = trim_meta.get("trim_rect", [0, 0, pixmap.width(), pixmap.height()])
+    cx, cy, cw, ch = [int(v) for v in crop_rect]
+    x0, y0 = cx, cy
+    x1, y1 = cx + cw, cy + ch
+
+    reason = "subject_bbox"
+
+    if mode == "safe":
+        # 严格框已经保证不会切到主体，这里只留"每边最多裁多少"的兜底，
+        # 防止背景判定整体跑偏时把画面裁得太狠。
+        max_trim_ratio = min(0.45, max(0.0, float(MULTIVIEW_SUBJECT_MAX_TRIM_RATIO)))
+        max_trim_x = int(trimmed_w * max_trim_ratio)
+        max_trim_y = int(trimmed_h * max_trim_ratio)
+
+        # 每一边最多裁 max_trim_*，宁可留白也不裁到主体
+        x0 = max(0, min(x0, max_trim_x))
+        y0 = max(0, min(y0, max_trim_y))
+        x1 = min(trimmed_w, max(x1, trimmed_w - max_trim_x))
+        y1 = min(trimmed_h, max(y1, trimmed_h - max_trim_y))
+
+        if bg_meta.get("touches_border"):
+            reason = "safe_bbox_subject_touches_border"
+        else:
+            reason = "safe_bbox"
+
+        min_keep = min(0.95, max(0.05, float(MULTIVIEW_SUBJECT_MIN_KEEP_RATIO)))
+        keep_ratio = (float(x1 - x0) * float(y1 - y0)) / max(1.0, float(trimmed_w * trimmed_h))
+        if keep_ratio < min_keep:
+            return _return_full("crop_too_small")
+    else:
+        x0 = max(0, min(x0, trimmed_w - 1))
+        y0 = max(0, min(y0, trimmed_h - 1))
+        x1 = max(x0 + 1, min(x1, trimmed_w))
+        y1 = max(y0 + 1, min(y1, trimmed_h))
+
+    x1 = max(x0 + 1, x1)
+    y1 = max(y0 + 1, y1)
+
+    if x0 <= 0 and y0 <= 0 and x1 >= trimmed_w and y1 >= trimmed_h:
+        return _return_full("nothing_to_crop")
+
+    cropped = trimmed.copy(x0, y0, x1 - x0, y1 - y0)
+
     final_crop_rect = [
-        int(trim_rect[0]) + cx,
-        int(trim_rect[1]) + cy,
-        cw,
-        ch
+        int(trim_rect[0]) + x0,
+        int(trim_rect[1]) + y0,
+        x1 - x0,
+        y1 - y0
     ]
 
     return cropped, {
         "original_capture_size": trim_meta.get("original_size", [pixmap.width(), pixmap.height()]),
         "trim_rect_in_capture": trim_rect,
         "crop_rect_in_capture": final_crop_rect,
+        "crop_mode": mode,
+        "crop_reason": reason,
         "bg_rgb": bg_meta.get("bg_rgb", [36, 36, 36]),
         "bg_hex": bg_meta.get("bg_hex", DEFAULT_ATLAS_BG),
     }
@@ -673,15 +868,14 @@ def build_row_height_layout(crop_records, canvas_w, canvas_h):
 
         all_indices = list(range(n))
 
-        for comb in combinations(all_indices, first_row_count):
-            row1_idx = set(comb)
-            row2_idx = [i for i in all_indices if i not in row1_idx]
-
+        def make_candidate(comb):
+            row1_set = set(comb)
             row1 = [scaled[i] for i in comb]
-            row2 = [scaled[i] for i in row2_idx]
+            row2 = [scaled[i] for i in all_indices if i not in row1_set]
 
-            row1.sort(key=lambda x: x["w"], reverse=True)
-            row2.sort(key=lambda x: x["w"], reverse=True)
+            # 按原始视角顺序排列（正/后/左/右），别让拼图里的视角顺序被打乱
+            row1.sort(key=lambda x: x["idx"])
+            row2.sort(key=lambda x: x["idx"])
 
             row1_w = sum(it["w"] for it in row1) + gap * max(0, len(row1) - 1)
             row2_w = sum(it["w"] for it in row2) + gap * max(0, len(row2) - 1)
@@ -692,13 +886,36 @@ def build_row_height_layout(crop_records, canvas_w, canvas_h):
             total_h = row1_h + gap + row2_h
             max_row_w = max(row1_w, row2_w)
 
-            fits = (max_row_w <= usable_w and total_h <= usable_h)
-            if not fits:
+            if max_row_w > usable_w or total_h > usable_h:
+                return None
+
+            return {
+                "row1": row1,
+                "row2": row2,
+                "row1_w": row1_w,
+                "row2_w": row2_w,
+                "row1_h": row1_h,
+                "row2_h": row2_h,
+                "total_h": total_h,
+                "max_row_w": max_row_w,
+            }
+
+        # 优先用"自然顺序"分组（前 N 个一行、其余一行），排版够用就不打乱视角顺序
+        natural = make_candidate(tuple(range(first_row_count)))
+        if natural is not None:
+            return natural
+
+        for comb in combinations(all_indices, first_row_count):
+            cand = make_candidate(comb)
+            if cand is None:
                 continue
 
-            width_balance = abs(row1_w - row2_w)
-            total_area = max_row_w * total_h
-            content_area = sum(it["w"] * it["h"] for it in row1) + sum(it["w"] * it["h"] for it in row2)
+            width_balance = abs(cand["row1_w"] - cand["row2_w"])
+            total_area = cand["max_row_w"] * cand["total_h"]
+            content_area = (
+                sum(it["w"] * it["h"] for it in cand["row1"])
+                + sum(it["w"] * it["h"] for it in cand["row2"])
+            )
             waste = total_area - content_area
 
             score = (
@@ -708,16 +925,7 @@ def build_row_height_layout(crop_records, canvas_w, canvas_h):
             )
 
             if best is None or score < best_score:
-                best = {
-                    "row1": row1,
-                    "row2": row2,
-                    "row1_w": row1_w,
-                    "row2_w": row2_w,
-                    "row1_h": row1_h,
-                    "row2_h": row2_h,
-                    "total_h": total_h,
-                    "max_row_w": max_row_w,
-                }
+                best = cand
                 best_score = score
 
         return best
@@ -813,6 +1021,8 @@ def render_row_height_atlas(placements, atlas_w, atlas_h):
                 "time": src_rec.get("time"),
 
                 "fit_mode": "subject_crop_row_height_layout",
+                "crop_mode": crop_meta.get("crop_mode"),
+                "crop_reason": crop_meta.get("crop_reason"),
                 "source_size": crop_meta.get("original_capture_size"),
                 "original_capture_size": crop_meta.get("original_capture_size"),
                 "trim_rect_in_capture": crop_meta.get("trim_rect_in_capture"),
@@ -830,7 +1040,7 @@ def render_row_height_atlas(placements, atlas_w, atlas_h):
     return atlas, manifest_tiles
 
 
-def build_multiview_atlas(tile_records, atlas_path, tile_size=DEFAULT_MULTI_TILE_SIZE):
+def build_multiview_atlas(tile_records, atlas_path, tile_size=DEFAULT_MULTI_TILE_SIZE, crop_mode=None):
     if not tile_records:
         raise RuntimeError("tile_records 为空")
 
@@ -848,7 +1058,7 @@ def build_multiview_atlas(tile_records, atlas_path, tile_size=DEFAULT_MULTI_TILE
         if src_w <= 0 or src_h <= 0:
             raise RuntimeError("输入截图尺寸无效: {}".format(rec["capture_path"]))
 
-        cropped, crop_meta = crop_subject_from_capture(src)
+        cropped, crop_meta = crop_subject_from_capture(src, mode=crop_mode)
 
         crop_w = cropped.width()
         crop_h = cropped.height()
@@ -892,6 +1102,10 @@ def build_multiview_atlas(tile_records, atlas_path, tile_size=DEFAULT_MULTI_TILE
 
     layout_mode = "row_height_4" if count <= 4 else "row_height_6"
 
+    effective_crop_mode = ""
+    if crop_records:
+        effective_crop_mode = str((crop_records[0].get("crop_meta") or {}).get("crop_mode", "") or "")
+
     manifest = {
         "type": "multiview_manifest",
         "time": now_str_readable(),
@@ -906,6 +1120,7 @@ def build_multiview_atlas(tile_records, atlas_path, tile_size=DEFAULT_MULTI_TILE
         "cols": 0,
         "rows": 0,
         "fit_mode": "subject_crop_row_height_layout",
+        "atlas_crop_mode": effective_crop_mode,
         "layout_mode": layout_mode,
         "tiles": shifted_tiles,
     }
