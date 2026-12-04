@@ -1019,6 +1019,12 @@ class AIGenPanel(QtWidgets.QWidget):
             self.set_status("无法用 AI 写提示词：{}".format(reason), write_log=True)
             return
 
+        # 除「提示词生成」外，其他模式都是拿选中截图去重绘的：
+        # 没选截图就没什么可写，也别让模型凭空编（白花 token）
+        if mode != MODE_PROMPT_ONLY and not self.get_selected_capture_record():
+            self.set_status("请先在截图页选中一张截图，再让 AI 写提示词", write_log=True)
+            return
+
         material_note = self.current_prompt_material_note()
 
         # 把当前截图 + 参考图一起发给文本模型，让它看着实际内容写
