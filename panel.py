@@ -822,12 +822,19 @@ class AIGenPanel(QtWidgets.QWidget):
             pass
 
     def build_prompt_stream_tail(self, mode, ref_count):
-        """流式过程中固定追加在正文后面的「材质指定：」部分。"""
+        """流式过程中固定追加在正文后面的「材质指定：」部分。
+
+        用户没填材质时不追加 —— 否则生成结果末尾会挂一个空的「材质指定：」，
+        看着像模型多写了内容。填了材质的就照旧保留。
+        """
         template = self.prompt_template_for(mode, ref_count)
         if PROMPT_MATERIAL_MARKER not in str(template or ""):
             return ""
 
         note = self.current_prompt_material_note()
+        if not note.strip():
+            return ""
+
         return "\n\n{}：{}".format(PROMPT_MATERIAL_MARKER, note)
 
     def collect_prompt_ai_images(self):
@@ -1072,7 +1079,11 @@ class AIGenPanel(QtWidgets.QWidget):
         material_note = self.current_prompt_material_note()
         current_text = self.prompt_edit.toPlainText()
 
-        new_text = compose_prompt_with_material(body, material_note) if PROMPT_MATERIAL_MARKER in current_text else body
+        # 只在用户确实填了材质时才拼「材质指定：」，否则纯正文，不留空标题
+        if PROMPT_MATERIAL_MARKER in current_text and material_note.strip():
+            new_text = compose_prompt_with_material(body, material_note)
+        else:
+            new_text = body
 
         self._prompt_ai_token += 1
         self.abort_prompt_ai()
